@@ -403,38 +403,84 @@ impl Drop for KeThread {
 }
 
 //pub fn spawn<T: Send>(f: fn(&mut T), ctx: *mut T) -> Result<Self, winresult::NtStatus> {
-pub struct KeTimer<T: Send>(PEX_TIMER, *mut (fn(&T), *const T));
+struct KeTimerState<T> {
+    callback: fn(&T),
+    context: *const T,
+    lock: UnsafeCell<KSPIN_LOCK>,
+    schedule: UnsafeCell<Option<(u64, u64)>>,
+}
+
+impl<T> KeTimerState<T> {
+    fn with_schedule<R>(&self, f: impl FnOnce(&mut Option<(u64, u64)>) -> R) -> R {
+        let old_irql = unsafe { KeAcquireSpinLockRaiseToDpc(self.lock.get()) };
+        let result = f(unsafe { &mut *self.schedule.get() });
+        unsafe { KeReleaseSpinLock(self.lock.get(), old_irql) };
+        result
+    }
+}
+
+fn interrupt_time_100ns() -> u64 {
+    let mut counter = 0;
+    unsafe { KeQueryInterruptTimePrecise(&mut counter) }
+}
+
+pub struct KeTimer<T: Send>(PEX_TIMER, *mut KeTimerState<T>);
 
 impl<T: Send> KeTimer<T> {
     pub fn new_hires(f: fn(&T), ctx: *const T) -> Result<Self, winresult::NtStatus> {
         extern "C" fn timer_trampoline<T>(timer: PEX_TIMER, context: PVOID) {
-            let (f, ctx) = unsafe { *(context as *mut _ as *const (fn(&T), *const T)) };
-            f(unsafe { &*ctx });
+            let state = unsafe { &*context.cast::<KeTimerState<T>>() };
+            if !state.with_schedule(|schedule| schedule.is_some()) {
+                return;
+            }
+            (state.callback)(unsafe { &*state.context });
+            state.with_schedule(|schedule| {
+                let Some((period, deadline)) = schedule else { return };
+                let now = interrupt_time_100ns();
+                // Stay on the original cadence. Skip deadlines that have passed
+                // or are too close to the current flip to schedule meaningfully.
+                let earliest = now + *period / 2;
+                let next = *deadline + *period;
+                *deadline = next + earliest.saturating_sub(next).div_ceil(*period) * *period;
+                unsafe { ExSetTimer(timer, -((*deadline - now) as i64), 0, null_mut()) };
+            });
         }
 
-        let context = Box::into_raw(Box::try_new((f, ctx as *const _)).map_err(|_| winresult::STATUS::NO_MEMORY)?);
+        let state = Box::into_raw(Box::try_new(KeTimerState {
+            callback: f,
+            context: ctx,
+            lock: UnsafeCell::new(0),
+            schedule: UnsafeCell::new(None),
+        }).map_err(|_| winresult::STATUS::NO_MEMORY)?);
 
         assert_irql!(<= DISPATCH_LEVEL);
-        let timer = unsafe { ExAllocateTimer(Some(timer_trampoline::<T>), context as *mut _, EX_TIMER_HIGH_RESOLUTION) };
+        let timer = unsafe { ExAllocateTimer(Some(timer_trampoline::<T>), state.cast(), EX_TIMER_HIGH_RESOLUTION) };
         if timer.is_null() {
+            drop(unsafe { Box::from_raw(state) });
             return Err(winresult::STATUS::UNSUCCESSFUL);
         }
 
-        Ok(Self(timer, context))
+        Ok(Self(timer, state))
     }
 
     pub fn start_periodic(&self, period: NtTime) -> Result<(), winresult::NtStatus> {
-        let period = period.0.ok_or(winresult::STATUS::INVALID_PARAMETER)?;
+        let period = period.0.filter(|&p| p > 0).ok_or(winresult::STATUS::INVALID_PARAMETER)?;
 
         assert_irql!(<= DISPATCH_LEVEL);
-        unsafe { ExSetTimer(self.0, -period, period, null_mut()) == 0 };
+        unsafe { &*self.1 }.with_schedule(|schedule| {
+            *schedule = Some((period as u64, interrupt_time_100ns() + period as u64));
+            unsafe { ExSetTimer(self.0, -period, 0, null_mut()) };
+        });
 
         Ok(())
     }
 
     pub fn cancel(&self) -> bool {
         assert_irql!(<= DISPATCH_LEVEL);
-        unsafe { ExCancelTimer(self.0, null_mut()) != 0 }
+        unsafe { &*self.1 }.with_schedule(|schedule| {
+            *schedule = None;
+            unsafe { ExCancelTimer(self.0, null_mut()) != 0 }
+        })
     }
 }
 
@@ -442,13 +488,12 @@ impl<T: Send> Drop for KeTimer<T> {
     fn drop(&mut self) {
         self.cancel();
 
-        drop(unsafe { Box::from_raw(self.1) });
-
         assert_irql!(<= APC_LEVEL);
         unsafe {
             let mut parameters = core::mem::zeroed();
             ExDeleteTimer(self.0, true as _, true as _, &mut parameters as *mut _);
         }
+        drop(unsafe { Box::from_raw(self.1) });
     }
 }
 
