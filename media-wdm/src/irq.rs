@@ -25,8 +25,8 @@
 //!   which it is not at DIRQL -- and signals the device's auto-reset
 //!   "ring progressed" event. It deliberately does **not** touch the used ring:
 //!   the ring stays single-owner (the IOCTL thread), so there is no lock here.
-//! * [`wait`] is what the 500 us busy stall became: one `KeWaitForSingleObject`
-//!   with a 500 us timeout on that event. A delivered interrupt wakes the IOCTL
+//! * [`wait`] waits for either that event or a 500 us high-resolution timer.
+//!   A delivered interrupt wakes the IOCTL
 //!   thread in microseconds; the caller then re-reads the used ring exactly as
 //!   before.
 //!
@@ -63,14 +63,12 @@ pub(crate) const NO_VECTOR: u16 = 0xFFFF;
 const WAIT_TIMEOUT_100NS: i64 = -5_000;
 
 /// Consecutive timed-out waits after which a cell stops waiting for the
-/// interrupt and returns to the old busy stall. `KeWaitForSingleObject` rounds a
-/// relative timeout up to the system tick (15.6 ms at the default 64 Hz), so
-/// this costs at most ~125 ms before the driver is back to 1.0.0.16 behaviour.
+/// interrupt and returns to the old busy stall.
 /// Any interrupt clears the counter, so this is not a one-way door.
 const FALLBACK_TIMEOUTS: u32 = 8;
 
-/// `NTSTATUS` of `KeWaitForSingleObject` when the relative timeout expired.
-const STATUS_TIMEOUT: u32 = 0x0000_0102;
+/// `KeWaitForMultipleObjects` selected the timer, the second wait object.
+const WAIT_TIMER: u32 = 1;
 
 /// `NTSTATUS` marker for "the interrupt object was never created".
 const CREATE_FAILED: u32 = 0xFFFF_FFFF;
@@ -108,6 +106,7 @@ struct IrqCell {
     /// Auto-reset event: waiters consume the signal, so a wakeup that arrives
     /// between "check the used ring" and "wait" is never lost.
     event: *mut wdm::KEVENT,
+    timer: wdm::PEX_TIMER,
     /// The virtio ISR status byte in the mapped settings BAR (null when the
     /// device exposes no ISR cap).
     isr_va: *mut u8,
@@ -150,6 +149,7 @@ const EMPTY_CELL: IrqCell = IrqCell {
     interrupt: ptr::null_mut(),
     create_status: CREATE_FAILED,
     event: ptr::null_mut(),
+    timer: ptr::null_mut(),
     isr_va: ptr::null_mut(),
     message: AtomicU32::new(0),
     msix: NO_VECTOR,
@@ -409,6 +409,12 @@ pub(crate) unsafe fn install(
     let in_range = message && info.MessageSignaled != 0 && table_index <= num_queues as u32;
     let vector = if in_range { table_index as u16 } else { NO_VECTOR };
 
+    if in_range {
+        unsafe {
+            (*cell).timer = wdm::ExAllocateTimer(None, ptr::null_mut(), wdm::EX_TIMER_HIGH_RESOLUTION);
+        }
+    }
+
     unsafe {
         (*cell).isr_va = isr_va;
         (*cell).message.store(message as u32, Ordering::SeqCst);
@@ -421,8 +427,8 @@ pub(crate) unsafe fn install(
         vlog(
             log,
             format_args!(
-                "irq: MSI-X enabled: both queues program queue_msix_vector={} (ISR status at 0x{:X})",
-                vector, isr_va as usize
+            "irq: MSI-X enabled: both queues program queue_msix_vector={} (ISR status at 0x{:X}, high-resolution timer={})",
+                vector, isr_va as usize, (!unsafe { (*cell).timer }.is_null()) as u8
             ),
         );
     } else {
@@ -455,13 +461,17 @@ pub(crate) unsafe fn release(device: wdf::WDFDEVICE, log: &mut dyn virtio_media:
     }
     log_summary(device, "release");
     unsafe {
+        let timer = core::mem::replace(&mut (*cell).timer, ptr::null_mut());
+        if !timer.is_null() {
+            wdm::ExDeleteTimer(timer, 1, 1, ptr::null_mut());
+        }
         (*cell).isr_va = ptr::null_mut();
         (*cell).msix = NO_VECTOR;
     }
     vlog(log, format_args!("irq: interrupt path disarmed (the object stays with the device)"));
 }
 
-/// One ring-progress wait: block on the device's event with a 500 us timeout,
+/// One ring-progress wait: block until the device's event or the 500 us timer,
 /// or busy-stall exactly like 1.0.0.16 when there is no interrupt to wait for.
 ///
 /// Called instead of `KeStallExecutionProcessor(500)` from every transport wait
@@ -474,7 +484,9 @@ pub(crate) unsafe fn wait(device: wdf::WDFDEVICE) {
     // Blocking is only legal at <= APC_LEVEL; every caller runs at PASSIVE, but
     // keep the guard so a future in-DPC call degrades to polling instead of
     // bugchecking.
-    let can_block = unsafe { (*cell).armed.load(Ordering::SeqCst) } != 0
+    let timer = unsafe { (*cell).timer };
+    let can_block = !timer.is_null()
+        && unsafe { (*cell).armed.load(Ordering::SeqCst) } != 0
         && unsafe { (*cell).poll_only.load(Ordering::Relaxed) } == 0
         && unsafe { wdm::ke_get_current_irql() } <= 1;
 
@@ -485,18 +497,27 @@ pub(crate) unsafe fn wait(device: wdf::WDFDEVICE) {
     }
 
     unsafe { (*cell).waits.fetch_add(1, Ordering::Relaxed) };
-    let mut timeout = unsafe { wdm::LARGE_INTEGER { QuadPart: WAIT_TIMEOUT_100NS } };
+    // The sequential I/O queue and device callback lock serialize transport
+    // waits and hardware release. A regular wait timeout follows the system
+    // clock tick and can leave a completed ring unobserved for ~16 ms.
+    let mut objects = [unsafe { (*cell).event }.cast::<c_void>(), timer.cast::<c_void>()];
     let status = unsafe {
-        wdm::KeWaitForSingleObject(
-            (*cell).event as *mut c_void,
+        wdm::ExSetTimer(timer, WAIT_TIMEOUT_100NS, 0, ptr::null_mut());
+        let status = wdm::KeWaitForMultipleObjects(
+            objects.len() as u32,
+            objects.as_mut_ptr(),
+            wdm::WAIT_TYPE::WaitAny as _,
             wdm::KWAIT_REASON::Executive,
             wdm::MODE::KernelMode.0 as i8,
             0,
-            &mut timeout as *mut wdm::LARGE_INTEGER,
-        )
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        wdm::ExCancelTimer(timer, ptr::null_mut());
+        status
     } as u32;
 
-    if status == STATUS_TIMEOUT {
+    if status == WAIT_TIMER {
         unsafe { (*cell).timeouts.fetch_add(1, Ordering::Relaxed) };
         let consecutive = unsafe { (*cell).consecutive.fetch_add(1, Ordering::Relaxed) } + 1;
         if consecutive > unsafe { (*cell).worst_dry } {
