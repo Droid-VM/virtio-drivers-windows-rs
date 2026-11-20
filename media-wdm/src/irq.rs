@@ -15,9 +15,8 @@
 //!   the object is bound to it (or to the INTx line when MSI-X is refused) and the
 //!   framework reconnects it on every start, which keeps `disable/enable` and
 //!   `pnputil /restart-device` cycles working without create/delete churn.
-//! * [`install`] runs in `EvtDevicePrepareHardware`, where the raw resource list
-//!   says which MSI-X table entry the OS assigned; it range-checks that index and
-//!   hands it back so the queues can program `queue_msix_vector`.
+//! * [`install`] runs in `EvtDevicePrepareHardware`, checks the interrupt
+//!   resources and uses the WDF message number to program `queue_msix_vector`.
 //! * `EvtInterruptIsr` reads the virtio ISR status byte. Under legacy INTx that
 //!   read is what deasserts the line; under MSI-X it is not needed, but it is the
 //!   only way to see *which* queue signalled (both queues share one vector), so
@@ -258,11 +257,10 @@ unsafe fn reset_stats(cell: *mut IrqCell) {
     }
 }
 
-/// The first interrupt descriptor of `list`, plus what the raw list says about
-/// the message: `(descriptor, is_message, table_index, message_count)`.
+/// The first interrupt descriptor's message flag, raw vector and message count.
 unsafe fn first_interrupt(
     list: wdf::WDFCMRESLIST,
-) -> Option<(wdf::PCM_PARTIAL_RESOURCE_DESCRIPTOR, bool, u32, u16)> {
+) -> Option<(bool, u32, u16)> {
     let get_count = wdf_fn!(wdf::PFN_WDFCMRESOURCELISTGETCOUNT, WdfCmResourceListGetCountTableIndex)?;
     let get_desc = wdf_fn!(wdf::PFN_WDFCMRESOURCELISTGETDESCRIPTOR, WdfCmResourceListGetDescriptorTableIndex)?;
     let n = get_count(wdf::WdfDriverGlobals, list);
@@ -276,13 +274,10 @@ unsafe fn first_interrupt(
         }
         let message = (unsafe { (*desc).Flags } as u32) & wdm::CM_RESOURCE_INTERRUPT_MESSAGE != 0;
         if message {
-            // `MessageInterrupt.Raw.Vector` is the MSI-X table entry index the
-            // bus driver assigned to this message (the *translated* Vector is
-            // the IDT vector). `install` range-checks it before use.
             let raw = unsafe { (*desc).u.MessageInterrupt.__bindgen_anon_1.Raw };
-            return Some((desc, true, raw.Vector, raw.MessageCount));
+            return Some((true, raw.Vector, raw.MessageCount));
         }
-        return Some((desc, false, 0, 0));
+        return Some((false, 0, 0));
     }
     None
 }
@@ -324,12 +319,10 @@ pub(crate) unsafe fn create(device: wdf::WDFDEVICE) -> u32 {
     config.EvtInterruptIsr = Some(evt_interrupt_isr);
     config.EvtInterruptWorkItem = Some(evt_interrupt_work_item);
 
-    let mut attributes: wdf::WDF_OBJECT_ATTRIBUTES = zeroed();
-    attributes.Size = size_of::<wdf::WDF_OBJECT_ATTRIBUTES>() as u32;
-    attributes.ParentObject = device as wdf::WDFOBJECT;
-
+    // KMDF already parents the interrupt to the device. An explicit parent
+    // requires AutomaticSerialization, which this interrupt does not use.
     let mut interrupt: wdf::WDFINTERRUPT = ptr::null_mut();
-    let status = create(wdf::WdfDriverGlobals, device, &mut config, &mut attributes, &mut interrupt);
+    let status = create(wdf::WdfDriverGlobals, device, &mut config, ptr::null_mut(), &mut interrupt);
     if status != ST_SUCCESS || interrupt.is_null() {
         unsafe { (*cell).create_status = if status == ST_SUCCESS { CREATE_FAILED } else { status } };
         dbg_line(b"irq: WdfInterruptCreate failed");
@@ -375,8 +368,7 @@ pub(crate) unsafe fn install(
     }
     out.installed = true;
 
-    // Ask WDF what it actually connected. Informational: the decision below uses
-    // the raw descriptor, which is what the device indexes its MSI-X table with.
+    // WDF reports the message number independently of the platform vector.
     let mut info: wdf::WDF_INTERRUPT_INFO = zeroed();
     info.Size = size_of::<wdf::WDF_INTERRUPT_INFO>() as u32;
     if let Some(get_info) = wdf_fn!(wdf::PFN_WDFINTERRUPTGETINFO, WdfInterruptGetInfoTableIndex) {
@@ -390,7 +382,7 @@ pub(crate) unsafe fn install(
         ),
     );
 
-    let Some((_raw_desc, message, table_index, message_count)) =
+    let Some((message, raw_vector, message_count)) =
         (unsafe { first_interrupt(resources_raw) })
     else {
         vlog(log, format_args!("irq: the raw resource list has no interrupt descriptor -> polling"));
@@ -406,18 +398,15 @@ pub(crate) unsafe fn install(
     vlog(
         log,
         format_args!(
-            "irq: raw interrupt descriptor: message={} table_index={} message_count={}",
-            message as u8, table_index, message_count
+            "irq: raw interrupt descriptor: message={} vector=0x{:X} message_count={}",
+            message as u8, raw_vector, message_count
         ),
     );
 
-    // `queue_msix_vector` is an index into the function's MSI-X table, and the
-    // device indexes that table with it: crosvm's `MsixConfig::trigger()` panics
-    // on an out-of-range entry, so refuse anything that cannot be a table entry.
-    // Every implementation we run on has `num_queues + 1` entries (crosvm:
-    // `num_interrupts + 1`, QEMU: `num_queues + 1`), so `index <= num_queues`
-    // is the conservative test.
-    let in_range = message && table_index < num_queues as u32 + 1;
+    // The PCI bus driver maps message N to MSI-X entry N by default. This
+    // driver requests one message and leaves the table's routing as assigned.
+    let table_index = info.MessageNumber;
+    let in_range = message && info.MessageSignaled != 0 && table_index <= num_queues as u32;
     let vector = if in_range { table_index as u16 } else { NO_VECTOR };
 
     unsafe {
