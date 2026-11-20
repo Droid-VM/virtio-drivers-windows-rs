@@ -168,6 +168,7 @@ const POOL_TARGET_BYTES: u64 = 96 * 1024 * 1024;
 // ---- NTSTATUS values used by the IOCTL handlers ---------------------------
 // (Kept as u32 because WDFRequestComplete takes a raw NTSTATUS.)
 const ST_SUCCESS: u32 = 0x0000_0000;
+const ST_DEVICE_BUSY: u32 = 0x8000_0011;
 const ST_UNSUCCESSFUL: u32 = 0xC000_0001;
 const ST_DATA_ERROR: u32 = 0xC000_003E;
 const ST_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
@@ -2009,7 +2010,7 @@ unsafe fn handle_ioctl(
         vmedia_abi::VM_IOCTL_GET_FRAME | vmedia_abi::VM_IOCTL_GET_FRAME_TAG => {
             ioctl_get_frame(request, in_len, out_len, live, owner, token, hint, code == vmedia_abi::VM_IOCTL_GET_FRAME_TAG)
         }
-        vmedia_abi::VM_IOCTL_CLOSE => ioctl_close(request, in_len, live, owner, token, hint),
+        vmedia_abi::VM_IOCTL_CLOSE => ioctl_close(live, owner, token, hint),
         vmedia_abi::VM_IOCTL_FLUSH => {
             ioctl_flush(request, in_len, out_len, live, owner, token, hint)
         }
@@ -2354,102 +2355,16 @@ unsafe fn close_encoder_owner(live:&mut LiveState,token:u32)->(u32,usize){
     }
 }
 
-/// Spins for the recovery CLOSE that runs inside OPEN (each spin stalls 500 us,
-/// so this is roughly half a second).
-const STALE_CLOSE_SPINS: u32 = 1000;
-
 unsafe fn ioctl_open(
     request: wdf::WDFREQUEST,
     in_len: usize,
     out_len: usize,
     live: &mut LiveState,
 ) -> (u32, usize) {
-    // ---- 1. which slot? --------------------------------------------------
-    //
-    // SESSION-OWNERSHIP (1.0.0.24): OPEN never touches a session that belongs
-    // to somebody else.  1.0.0.23 closed "the" open session here, which is
-    // exactly what Chromium's two decoder wrappers hit: the second OPEN
-    // destroyed the first decoder's host session, and the first decoder's CLOSE
-    // then destroyed the second's (this function's sibling, ioctl_close).
-    //
-    // The rule now is: use a free slot; if every slot is taken, close the
-    // **oldest** session (the one whose client has been replaced) and use its
-    // slot -- never a silent "fail forever" (the P2-2e wedge), and never the
-    // live session of a client that is still working.
-    let slot = match live.free_slot() {
-        Some(i) => i,
-        None => {
-            let Some(old) = live.oldest() else {
-                // Unreachable: free_slot() only fails when every slot is open.
-                return (ST_INSUFFICIENT_RESOURCES, 0);
-            };
-            let old_host = live.sessions[old].host_id;
-            let old_token = live.sessions[old].token;
-            live.stale_closes = live.stale_closes.saturating_add(1);
-            let mut head = virtio_media::LineBuf::new();
-            let _ = write!(
-                head,
-                "OPEN: all {} session slot(s) busy (live: {}) -> replacing the oldest (token {}, host {}) before the new one",
-                p1d::VMEDIA_MAX_SESSIONS,
-                live_session_summary(live).as_str(),
-                old_token,
-                old_host
-            );
-            io_log_line(head.as_str());
-            let req = live.io.req_base();
-            let resp = live.io.resp_base();
-            let closed = match p1d::close_session(
-                &mut live.io.mmio,
-                &mut live.io.q0,
-                &req,
-                &resp,
-                old_host,
-                &mut live.sessions[old].cfg,
-                STALE_CLOSE_SPINS,
-                &mut IoLog,
-            ) {
-                Ok(()) => {
-                    io_log_line("OPEN: oldest session closed");
-                    true
-                }
-                Err(e) => {
-                    let _ = map_error(e);
-                    io_log_line("OPEN: device refused the stale CLOSE -> dropping the guest state anyway");
-                    false
-                }
-            };
-            let _ = closed;
-            // A mapping of that session describes pool ranges the sweep below is
-            // about to MUNMAP, so it goes first.
-            let _ = unsafe { drain_mappings(&mut live.sessions[old], "OPEN(stale)") };
-            let owed = p1d::pending_mappings(&live.sessions[old].cfg);
-            if owed != 0 {
-                let n = p1d::release_all_mappings(
-                    &mut live.io.mmio,
-                    &mut live.io.q0,
-                    &req,
-                    &resp,
-                    &mut live.sessions[old].cfg,
-                    &mut IoLog,
-                );
-                let mut line = virtio_media::LineBuf::new();
-                let _ = write!(
-                    line,
-                    "OPEN: pool sweep of token {} released {} of {} leftover mapping(s), {} still owed",
-                    old_token,
-                    n,
-                    owed,
-                    p1d::pending_mappings(&live.sessions[old].cfg)
-                );
-                io_log_line(line.as_str());
-            }
-            // Keep the slot's token allocation in `alloc_token`, but make the
-            // dead generation unusable from here on: the slot is reset below.
-            live.sessions[old].clear();
-            old
-        }
-    };
-    // ---- 2. validate the request (no state touched yet) ------------------
+    let file = request_file_object(request);
+    if file.is_null() {
+        return (ST_INVALID_DEVICE_STATE, 0);
+    }
     let (inp, got) = match request_input(request, 0) {
         Ok(v) => v,
         Err(st) => return (st, 0),
@@ -2504,37 +2419,14 @@ unsafe fn ioctl_open(
     if olen < size_of::<vmedia_abi::VM_OPEN_OUT>() || out_len < olen {
         return (ST_BUFFER_TOO_SMALL, 0);
     }
-    // ---- 3. open the host session on the chosen slot ---------------------
+    let Some(slot) = live.free_slot() else {
+        io_log_line("OPEN decoder: all session slots are in use");
+        return (ST_DEVICE_BUSY, 0);
+    };
+
     let pool_len = live.io.pool_len as u32;
     let (io, s) = live.split(slot);
-    // A slot that was replaced above still owes its old cfg's MUNMAPs, and the
-    // open below must not start on top of pool ranges this device still holds.
-    let _ = unsafe { drain_mappings(s, "OPEN") };
-    {
-        let owed = p1d::pending_mappings(&s.cfg);
-        if owed != 0 {
-            let req = io.req_base();
-            let resp = io.resp_base();
-            let n = p1d::release_all_mappings(
-                &mut io.mmio,
-                &mut io.q0,
-                &req,
-                &resp,
-                &mut s.cfg,
-                &mut IoLog,
-            );
-            let mut line = virtio_media::LineBuf::new();
-            let _ = write!(
-                line,
-                "OPEN: pool sweep released {} of {} leftover mapping(s), {} still owed",
-                n,
-                owed,
-                p1d::pending_mappings(&s.cfg)
-            );
-            io_log_line(line.as_str());
-        }
-        s.cfg = SessionConfig::empty();
-    }
+    debug_assert_eq!(s.file_object, 0);
     let req = io.req_base();
     let resp = io.resp_base();
     // The split borrow ends with this call: everything below touches
@@ -2548,6 +2440,7 @@ unsafe fn ioctl_open(
             {
                 let s = &mut live.sessions[slot];
                 s.open = true;
+                s.file_object = file as usize;
                 s.token = token;
                 s.host_id = session_id;
                 s.codec = codec;
@@ -2571,14 +2464,13 @@ unsafe fn ioctl_open(
             };
             let _ = write!(
                 opened,
-                "OPEN: token {} = slot {} host session {} open (opens={} closes={} failed_closes={} stale_closes={} open_sessions={}) codec={}",
+                "OPEN: token {} = slot {} host session {} open (opens={} closes={} failed_closes={} open_sessions={}) codec={}",
                 token,
                 slot,
                 session_id,
                 live.opens,
                 live.closes,
                 live.failed_closes,
-                live.stale_closes,
                 live.open_sessions(),
                 codec_name
             );
@@ -3341,8 +3233,6 @@ unsafe fn drain_mappings(s: &mut SessionSlot, why: &str) -> p1d::ReleasedMapping
 }
 
 unsafe fn ioctl_close(
-    request: wdf::WDFREQUEST,
-    in_len: usize,
     live: &mut LiveState,
     owner: p1d::Owner,
     token: u32,
@@ -3404,23 +3294,22 @@ unsafe fn ioctl_close(
             return (ST_SUCCESS, 0);
         }
     };
+    unsafe { close_decoder_slot(live, slot) };
+    (ST_SUCCESS, 0)
+}
+
+unsafe fn close_decoder_slot(live: &mut LiveState, slot: usize) {
     let device = live.io.mmio.wdf_device;
     let (io, s) = live.split(slot);
     // CONCURRENT-MAPPING: nothing may stay mapped across a CLOSE, and this runs
     // before `close_session` for the same reason it always did -- a mapped
     // buffer would keep its capture buffer out of the queue being torn down.
     let _ = unsafe { drain_mappings(s, "CLOSE") };
-    let (inp, got) = match request_input(request, 0) {
-        Ok(v) => v,
-        Err(_) => (ptr::null_mut(), 0),
-    };
-    let _ = in_len;
     // The host id comes from the *slot*, not from the request: a legacy client
     // may echo anything, and the slot is the authority on which host session
     // this generation owns.
     let session_id = s.host_id;
     let token_closed = s.token;
-    let _ = (inp, got);
     let req = io.req_base();
     let resp = io.resp_base();
     let result = p1d::close_session(
@@ -3442,26 +3331,21 @@ unsafe fn ioctl_close(
     // `clear()` keeps the token (so a *later* CLOSE with the same token is
     // recognised as "already closed" rather than "never existed") but drops the
     // host id and the whole cfg -- see the ownership rule in `resolve`.
-    s.open = false;
-    s.host_id = 0;
-    s.pending_aus = 0;
-    s.frames = p1d::PendingFrames::empty();
-    s.cfg = SessionConfig::empty();
+    s.clear();
     // PER-SESSION-LIVESTATE (1.0.0.25): this slot's latched error state goes with
     // the session.  A stale async errno owned by this slot must not be inherited
     // by the next session that reuses it, and a routed ERROR event that was
     // waiting for this session is meaningless now.
     virtio_media::clear_async_err(&mut io.q0, slot as u8);
-    s.event_err = 0;
     let mut line = virtio_media::LineBuf::new();
     match result {
         Ok(()) => {
             live.closes = live.closes.saturating_add(1);
             let _ = write!(
                 line,
-                "CLOSE: token {} (host session {}) closed: {} AU sent / {} frame decoded (opens={} closes={} failed_closes={} stale_closes={} open_sessions={})",
+                "CLOSE: token {} (host session {}) closed: {} AU sent / {} frame decoded (opens={} closes={} failed_closes={} open_sessions={})",
                 token_closed, session_id, aus_sent, frames_got,
-                live.opens, live.closes, live.failed_closes, live.stale_closes,
+                live.opens, live.closes, live.failed_closes,
                 live.open_sessions()
             );
             io_log_line(line.as_str());
@@ -3481,7 +3365,6 @@ unsafe fn ioctl_close(
     // timeouts/fallbacks) so a CLOSE line shows whether the decode was actually
     // interrupt-driven.
     irq::log_summary(device, "CLOSE");
-    (ST_SUCCESS, 0)
 }
 
 /// P3-2 / 1.0.0.11: flush = drop the queued access units and undelivered frames
@@ -3580,14 +3463,7 @@ unsafe fn ioctl_flush(
         Err(e) => {
             // The old session is gone either way; forget it so the next OPEN/SEND
             // can bring up a new one (no wedged ST_INVALID_DEVICE_STATE).
-            {
-                let s = &mut live.sessions[slot];
-                s.open = false;
-                s.host_id = 0;
-                s.pending_aus = 0;
-                s.frames = p1d::PendingFrames::empty();
-                s.cfg = SessionConfig::empty();
-            }
+            live.sessions[slot].clear();
             let status = map_error(e);
             let mut line = virtio_media::LineBuf::new();
             let _ = write!(
@@ -3759,7 +3635,18 @@ unsafe extern "C" fn evt_file_cleanup(file:wdf::WDFFILEOBJECT){
         let live=(*(ptr::addr_of!(SLOTS) as *const DevSlot).add(idx)).live;
         if !live.is_null(){
             let live=&mut *live;
-            if !live.is_decoder&&live.encoder.owns_file(file as usize){
+            if live.is_decoder {
+                for slot in 0..live.sessions.len() {
+                    let session = &live.sessions[slot];
+                    if session.open && session.file_object == file as usize {
+                        io_log_line("decoder file cleanup: reclaiming session");
+                        unsafe { close_decoder_slot(live, slot) };
+                    }
+                }
+                if let Some(events) = live.io.mmio.events.as_mut() {
+                    events.sync_owners(&live.sessions, live.encoder);
+                }
+            } else if live.encoder.owns_file(file as usize){
                 let token=live.encoder.token;
                 io_log_line("encoder file cleanup: reclaiming token-owned session");
                 let _=close_encoder_owner(live,token);

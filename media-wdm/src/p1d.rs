@@ -634,6 +634,7 @@ impl Io {
 /// `VM_OPEN_OUT.SessionId` reports) and only names the host object.
 pub(crate) struct SessionSlot {
     pub(crate) open: bool,
+    pub(crate) file_object: usize,
     /// generation token handed to the client at OPEN / FLUSH (0 = never issued)
     pub(crate) token: u32,
     /// virtio-media (host) session id this slot currently owns
@@ -677,6 +678,7 @@ impl SessionSlot {
             ptr::addr_of_mut!((*dst).$name).write($value);
         }; }
         field!(open, false);
+        field!(file_object, 0);
         field!(token, 0);
         field!(host_id, 0);
         field!(codec, vmedia_abi::VM_OPEN_CODEC_H264);
@@ -703,6 +705,7 @@ impl SessionSlot {
     pub(crate) fn empty() -> Self {
         Self {
             open: false,
+            file_object: 0,
             token: 0,
             host_id: 0,
             codec: vmedia_abi::VM_OPEN_CODEC_H264,
@@ -724,6 +727,7 @@ impl SessionSlot {
     /// OPEN must not inherit.
     pub(crate) fn clear(&mut self) {
         self.open = false;
+        self.file_object = 0;
         self.host_id = 0;
         self.pending_aus = 0;
         self.frames = PendingFrames::empty();
@@ -820,9 +824,6 @@ pub(crate) struct LiveState {
     /// session is visible in `VirtioMediaIoctlLog` without a kernel debugger.
     pub(crate) opens: u32,
     pub(crate) closes: u32,
-    /// Sessions that were still open when a new OPEN found every slot busy and
-    /// had to close the oldest one first.
-    pub(crate) stale_closes: u32,
     /// CLOSE commands the device refused; the guest clears its state anyway.
     pub(crate) failed_closes: u32,
     /// Every IOCTL that reached this device instance (activity of the session).
@@ -867,7 +868,6 @@ impl LiveState {
         field!(card, card);
         field!(opens, 0);
         field!(closes, 0);
-        field!(stale_closes, 0);
         field!(failed_closes, 0);
         field!(ioctls, 0);
         field!(legacy_requests, 0);
@@ -937,22 +937,6 @@ impl LiveState {
             self.next_token = 1;
         }
         t
-    }
-
-    /// The oldest live session (lowest token), used when every slot is busy.
-    pub(crate) fn oldest(&self) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for (i, s) in self.sessions.iter().enumerate() {
-            if !s.open {
-                continue;
-            }
-            match best {
-                None => best = Some(i),
-                Some(b) if s.token < self.sessions[b].token => best = Some(i),
-                _ => {}
-            }
-        }
-        best
     }
 
     /// A free slot, if any.

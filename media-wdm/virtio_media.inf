@@ -133,7 +133,7 @@ Class          = Media
 ClassGuid      = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider       = %ManufacturerName%
 CatalogFile    = virtio_media.cat
-DriverVer      = 11/20/2026,1.0.0.37
+DriverVer      = 11/20/2026,1.0.0.38
 PnpLockdown    = 1
 
 [DestinationDirs]
