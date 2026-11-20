@@ -120,13 +120,20 @@
 ;; unchanged against it.  Only the driver's internal version moves (1.0.0.25).
 ;;
 
+;; REQUESTOR-ATTACH (1.0.0.37): the I/O queue is sequential and MAP_FRAME blocks,
+;; so a second decoding process's request was presented on the first process's
+;; thread and MAP_FRAME mapped its frame into the wrong address space (0xC0000005
+;; in the UMD; its releases unmapped nothing).  Every IOCTL now runs attached to
+;; the requestor's address space.  No ABI change.
+;;
+
 [Version]
 Signature      = "$Windows NT$"
 Class          = Media
 ClassGuid      = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider       = %ManufacturerName%
 CatalogFile    = virtio_media.cat
-DriverVer      = 11/20/2026,1.0.0.36
+DriverVer      = 11/20/2026,1.0.0.37
 PnpLockdown    = 1
 
 [DestinationDirs]

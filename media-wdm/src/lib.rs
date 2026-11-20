@@ -195,6 +195,59 @@ macro_rules! wdf_table_fn {
     }};
 }
 
+// ntifs.h, not in the wdm.h bindings.
+unsafe extern "C" {
+    fn IoGetRequestorProcess(irp: *mut c_void) -> wdm::PEPROCESS;
+    fn KeStackAttachProcess(process: wdm::PEPROCESS, apc_state: *mut KApcState);
+    fn KeUnstackDetachProcess(apc_state: *mut KApcState);
+}
+
+/// KAPC_STATE is 0x30 bytes on ARM64; opaque storage with room to spare.
+#[repr(C, align(16))]
+struct KApcState([u64; 8]);
+
+/// Attachment to the address space of the process that sent a request, undone on drop.
+///
+/// The I/O queue is sequential and MAP_FRAME blocks for a frame, so a request that
+/// arrives meanwhile is presented later on the thread that completed the previous one --
+/// possibly another process's thread.  MAP_FRAME maps the capture buffer into the
+/// *current* address space and the release paths unmap by comparing against
+/// `IoGetCurrentProcess`, so without this a second decoding process got its frames
+/// mapped into the first one's address space (VA unmapped in the caller -> 0xC0000005
+/// in the UMD) and its releases unmapped nothing.  Attached, `IoGetCurrentProcess`
+/// is the requestor and every existing path is right.
+struct RequestorAttach<'a> {
+    apc: &'a mut KApcState,
+    attached: bool,
+}
+
+impl<'a> RequestorAttach<'a> {
+    unsafe fn new(request: wdf::WDFREQUEST, apc: &'a mut KApcState) -> Self {
+        let mut me = Self { apc, attached: false };
+        let Some(pfn) = wdf_table_fn!(wdf::PFN_WDFREQUESTWDMGETIRP, WdfRequestWdmGetIrpTableIndex) else {
+            return me;
+        };
+        let irp = unsafe { pfn(wdf::WdfDriverGlobals, request) } as *mut c_void;
+        if irp.is_null() {
+            return me;
+        }
+        let requestor = unsafe { IoGetRequestorProcess(irp) };
+        if !requestor.is_null() && requestor != unsafe { wdm::IoGetCurrentProcess() } {
+            unsafe { KeStackAttachProcess(requestor, me.apc) };
+            me.attached = true;
+        }
+        me
+    }
+}
+
+impl Drop for RequestorAttach<'_> {
+    fn drop(&mut self) {
+        if self.attached {
+            unsafe { KeUnstackDetachProcess(self.apc) };
+        }
+    }
+}
+
 /// The `wdk` crate pulls in `alloc`; a driver has to supply the kernel pool
 /// backed allocator (same one `gpu-wddm` uses).
 #[global_allocator]
@@ -318,6 +371,7 @@ static mut IOLOG_LEN: usize = 0;
 static mut IOLOG_LOCK: wdm::KSPIN_LOCK = 0;
 static LAST_FLUSH_LEN: AtomicUsize = AtomicUsize::new(0);
 static IOCTL_TICK: AtomicUsize = AtomicUsize::new(0);
+static IOCTL_FOREIGN_LOGS: AtomicUsize = AtomicUsize::new(0);
 
 struct IoLog;
 
@@ -3572,13 +3626,22 @@ unsafe extern "C" fn evt_io_device_control(
         );
         io_log_line(head.as_str());
     }
-    let (status, information) = handle_ioctl(
-        device,
-        request,
-        output_buffer_length,
-        input_buffer_length,
-        io_control_code,
-    );
+    let (status, information) = {
+        let mut apc = KApcState([0; 8]);
+        let attach = unsafe { RequestorAttach::new(request, &mut apc) };
+        if attach.attached && IOCTL_FOREIGN_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+            let mut line = virtio_media::LineBuf::new();
+            let _ = write!(line, "IOCTL 0x{:08X}: presented on another process's thread -> attached to the requestor", io_control_code);
+            io_log_line(line.as_str());
+        }
+        handle_ioctl(
+            device,
+            request,
+            output_buffer_length,
+            input_buffer_length,
+            io_control_code,
+        )
+    };
     if verbose || status != ST_SUCCESS {
         let mut tail = virtio_media::LineBuf::new();
         let _ = write!(tail, "IOCTL 0x{:08X} -> NTSTATUS 0x{:08X} info={}", io_control_code, status, information);

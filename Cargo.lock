@@ -727,6 +727,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtio-media-wdm"
+version = "0.1.0"
+dependencies = [
+ "microseh",
+ "wdk",
+ "winresult",
+]
+
+[[package]]
 name = "wasm-bindgen"
 version = "0.2.122"
 source = "registry+https://github.com/rust-lang/crates.io-index"
