@@ -409,7 +409,7 @@ pub(crate) unsafe fn install(
     let in_range = message && info.MessageSignaled != 0 && table_index <= num_queues as u32;
     let vector = if in_range { table_index as u16 } else { NO_VECTOR };
 
-    if in_range {
+    if in_range && unsafe { (*cell).timer.is_null() } {
         unsafe {
             (*cell).timer = wdm::ExAllocateTimer(None, ptr::null_mut(), wdm::EX_TIMER_HIGH_RESOLUTION);
         }
@@ -487,6 +487,7 @@ pub(crate) unsafe fn wait(device: wdf::WDFDEVICE) {
     let timer = unsafe { (*cell).timer };
     let can_block = !timer.is_null()
         && unsafe { (*cell).armed.load(Ordering::SeqCst) } != 0
+        && unsafe { (*cell).msix } != NO_VECTOR
         && unsafe { (*cell).poll_only.load(Ordering::Relaxed) } == 0
         && unsafe { wdm::ke_get_current_irql() } <= 1;
 
