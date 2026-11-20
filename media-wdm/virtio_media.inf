@@ -133,7 +133,7 @@ Class          = Media
 ClassGuid      = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider       = %ManufacturerName%
 CatalogFile    = virtio_media.cat
-DriverVer      = 11/20/2026,1.0.0.39
+DriverVer      = 11/20/2026,1.0.0.40
 PnpLockdown    = 1
 
 [DestinationDirs]
@@ -144,6 +144,8 @@ VirtioMedia_Files.Drivers = 13
 
 [SourceDisksFiles]
 virtio_media.sys = 1,,
+mft_h264_encoder_arm64.dll = 1,,
+mft_h264_encoder_x86.dll = 1,,
 mft_hevc_encoder_arm64.dll = 1,,
 mft_hevc_encoder_x86.dll = 1,,
 
@@ -169,6 +171,8 @@ HKR,,FriendlyName,,%VirtioMedia.DeviceDesc%
 
 [VirtioMedia_Files.Drivers]
 virtio_media.sys,,,2
+mft_h264_encoder_arm64.dll
+mft_h264_encoder_x86.dll
 mft_hevc_encoder_arm64.dll
 mft_hevc_encoder_x86.dll
 

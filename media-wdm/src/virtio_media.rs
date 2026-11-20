@@ -161,9 +161,12 @@ pub const V4L2_FORMAT_WIDTH: usize = 8;
 pub const V4L2_FORMAT_HEIGHT: usize = 12;
 pub const V4L2_FORMAT_PIXELFORMAT: usize = 16;
 pub const V4L2_FORMAT_FIELD: usize = 20;
+pub const V4L2_FORMAT_COLORSPACE: usize = 24;
 pub const V4L2_FORMAT_SIZEIMAGE: usize = 28;
 pub const V4L2_FORMAT_BYTESPERLINE: usize = 32;
 pub const V4L2_FORMAT_NUM_PLANES: usize = 188;
+pub const V4L2_FORMAT_QUANTIZATION: usize = 191;
+pub const V4L2_FORMAT_XFER_FUNC: usize = 192;
 
 // `struct v4l2_requestbuffers`: 20 bytes.
 pub const V4L2_REQBUFS_SIZE: usize = 20;

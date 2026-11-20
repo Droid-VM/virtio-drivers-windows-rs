@@ -179,7 +179,7 @@ impl EncoderSlot {
     pub const fn new(input_capacity: usize) -> Self {
         Self { configured:false, draining:false, drained:false, empty_drain_pending:false, format_ready:false,input_sizeimage:0,input_stride:0,output_sizeimage:0,queues:None,pending_packet:None,pool_ranges:EncoderPoolRanges::new(0),input_buffer_count:0,output_buffer_count:0, config: VM_ENCODER_CONFIG {
             Version:0,Size:0,SessionToken:0,Width:0,Height:0,YStride:0,UVStride:0,
-            UVOffset:0,FrameRateNum:0,FrameRateDen:0,Bitrate:0,GopFrames:0,Flags:0,Reserved0:0 },
+            UVOffset:0,FrameRateNum:0,FrameRateDen:0,Bitrate:0,GopFrames:0,Flags:0,Colorimetry:0 },
             layout:Nv12Layout { y_end:0, uv_end:0, total:0 }, input_capacity,
             input_ids:[0;MAX_ENCODER_INPUTS],input_used:[false;MAX_ENCODER_INPUTS],
             inputs_accepted:0,inputs_completed:0,packets_completed:0,terminal_error:0 }

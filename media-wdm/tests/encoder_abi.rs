@@ -14,7 +14,7 @@ fn config() -> VM_ENCODER_CONFIG {
     VM_ENCODER_CONFIG { Version: VM_ENCODER_ABI_VERSION, Size: 56, SessionToken: 7,
         Width: 64, Height: 48, YStride: 64, UVStride: 64, UVOffset: 3072,
         FrameRateNum: 30, FrameRateDen: 1, Bitrate: 2_000_000, GopFrames: 60,
-        Flags: 0, Reserved0: 0 }
+        Flags: 0, Colorimetry: 0 }
 }
 fn input() -> VM_ENCODER_INPUT {
     VM_ENCODER_INPUT { Version: VM_ENCODER_ABI_VERSION, Size: 56, SessionToken: 7,
@@ -56,7 +56,7 @@ fn config_rejects_reserved_field_in_either_mode() {
     for mode in [0, VM_ENCODER_CONFIG_CBR] {
         let mut c = config();
         c.Flags = mode;
-        c.Reserved0 = 1;
+        c.Colorimetry = 1 << 24;
         assert_eq!(validate_config(&c), Err(EncoderRequestError::Reserved));
     }
 }

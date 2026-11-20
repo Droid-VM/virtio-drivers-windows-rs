@@ -46,7 +46,14 @@ pub fn validate_config(c: &VM_ENCODER_CONFIG) -> Result<Nv12Layout, EncoderReque
     if c.Version != VM_ENCODER_ABI_VERSION { return Err(EncoderRequestError::Version); }
     if c.Size as usize != core::mem::size_of::<VM_ENCODER_CONFIG>() { return Err(EncoderRequestError::Size); }
     if c.Flags & !VM_ENCODER_CONFIG_CBR != 0 { return Err(EncoderRequestError::Flags); }
-    if c.Reserved0 != 0 { return Err(EncoderRequestError::Reserved); }
+    let [colorspace, quantization, transfer, reserved] = c.Colorimetry.to_le_bytes();
+    if !matches!(colorspace, 0 | 1 | 3 | 5 | 6 | 10)
+        || quantization > 2
+        || !matches!(transfer, 0 | 1 | 5 | 7)
+        || reserved != 0
+    {
+        return Err(EncoderRequestError::Reserved);
+    }
     if c.Width == 0 || c.Height == 0 || (c.Width & 1) != 0 || (c.Height & 1) != 0 {
         return Err(EncoderRequestError::Dimensions);
     }

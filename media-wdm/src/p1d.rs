@@ -1947,6 +1947,10 @@ pub(crate) unsafe fn configure_encoder_formats(
         0,
         config.YStride,
     );
+    let [colorspace, quantization, transfer, _] = config.Colorimetry.to_le_bytes();
+    virtio_media::write_u32(&mut fmt, virtio_media::V4L2_FORMAT_COLORSPACE, colorspace.into());
+    fmt[virtio_media::V4L2_FORMAT_QUANTIZATION] = quantization;
+    fmt[virtio_media::V4L2_FORMAT_XFER_FUNC] = transfer;
     let used = do_ioctl(
         mmio, q0, req_base, resp, host_id, virtio_media::V4L2_IOCTL_S_FMT,
         &fmt, &mut out, log,

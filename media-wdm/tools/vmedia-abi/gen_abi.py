@@ -47,8 +47,8 @@ ABI_VERSION = 1
 
 # Current ABI revision.  Every bump changes the number a client compares against
 # VM_OPEN_OUT.DriverVersion; see the per-feature MIN_* gates below.
-DRIVER_VERSION = 0x0001_0024  # 1.0.0.36: runtime encoder bitrate
-DRIVER_STRING = "1.0.0.36"
+DRIVER_VERSION = 0x0001_0028  # 1.0.0.40: encoder colorimetry
+DRIVER_STRING = "1.0.0.40"
 
 TAG_MIN_VERSION = 0x0001_001A  # 1.0.0.26: TAG ioctls
 SESSION_OWNERSHIP_MIN_VERSION = 0x0001_0018  # 1.0.0.24: tokens, SEND_EX
@@ -319,7 +319,8 @@ C_STRUCTS = {
         ("u32", "Bitrate", ["target bitrate in bits per second"], "  "),
         ("u32", "GopFrames", ["maximum keyframe interval"], "  "),
         ("u32", "Flags", ["mode flags: 0 = VBR (default), VM_ENCODER_CONFIG_CBR = CBR; other bits must be 0"], "  "),
-        ("u32", "Reserved0", ["must be 0"], "  "),
+        ("u32", "Colorimetry", ["V4L2 colorspace, quantization and transfer in successive low bytes.",
+                              "Zero preserves the backend's default colorimetry."], "  "),
     ],
     "VM_ENCODER_INPUT": [
         ("u32", "Version", ["VM_ENCODER_ABI_VERSION"], "  "),
@@ -590,7 +591,8 @@ R_STRUCTS = [
         ("u32", "Bitrate", ["target bitrate in bits per second"]),
         ("u32", "GopFrames", ["maximum keyframe interval"]),
         ("u32", "Flags", ["mode flags: 0 = VBR (default), VM_ENCODER_CONFIG_CBR = CBR; other bits must be 0"]),
-        ("u32", "Reserved0", ["must be 0"]),
+        ("u32", "Colorimetry", ["V4L2 colorspace, quantization and transfer in successive low bytes.",
+                              "Zero preserves the backend's default colorimetry."]),
     ]),
     ("VM_ENCODER_INPUT", None, [
         ("u32", "Version", ["VM_ENCODER_ABI_VERSION"]),
