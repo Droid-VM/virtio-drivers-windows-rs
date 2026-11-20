@@ -6,12 +6,13 @@ pub struct EncoderOwner {
     pub open: bool,
     pub host_id: u32,
     pub token: u32,
+    pub coded_fourcc: u32,
     /// Opaque WDFFILEOBJECT identity; never dereferenced by the pure state model.
     pub file_object: usize,
 }
 impl EncoderOwner {
     pub const fn empty() -> Self {
-        Self { open: false, host_id: 0, token: 0, file_object: 0 }
+        Self { open: false, host_id: 0, token: 0, coded_fourcc: 0, file_object: 0 }
     }
 
     pub fn install(&mut self, host_id: u32, token: u32) -> Result<(), EncoderStateError> {

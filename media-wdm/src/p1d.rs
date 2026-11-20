@@ -1925,13 +1925,14 @@ pub(crate) fn fourcc_name(fourcc: u32) -> &'static str {
 /// caller (`rollback_configure`: STREAMOFF both queues, MUNMAP every range,
 /// `REQBUFS(0)` both queues).  A client retries SEND once per access unit on the
 /// Negotiate encoder queue formats in the V4L2 reverse direction: NV12 enters
-/// OUTPUT and encoded H.264 leaves CAPTURE.
+/// OUTPUT and the selected coded format leaves CAPTURE.
 pub(crate) unsafe fn configure_encoder_formats(
     mmio: &mut Kmmio,
     q0: &mut virtio_media::Queue,
     req_base: &virtio_media::Buf,
     resp: &virtio_media::Buf,
     host_id: u32,
+    coded_fourcc: u32,
     config: &vmedia_abi::VM_ENCODER_CONFIG,
     log: &mut dyn virtio_media::Log,
 ) -> Result<(u32, u32, u32), virtio_media::Error> {
@@ -1971,7 +1972,7 @@ pub(crate) unsafe fn configure_encoder_formats(
         virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
         config.Width,
         config.Height,
-        virtio_media::V4L2_PIX_FMT_H264,
+        coded_fourcc,
         0,
         0,
     );
@@ -1988,12 +1989,12 @@ pub(crate) unsafe fn configure_encoder_formats(
     }
     let output_fourcc = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_PIXELFORMAT);
     let output_size = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_SIZEIMAGE);
-    if output_fourcc != virtio_media::V4L2_PIX_FMT_H264 || output_size == 0 {
+    if output_fourcc != coded_fourcc || output_size == 0 {
         return Err(virtio_media::Error::DeviceStatus(0));
     }
     vlog(log, format_args!(
-        "ENC S_FMT: OUTPUT NV12 stride={} sizeimage={} / CAPTURE H264 sizeimage={}",
-        input_stride, input_size, output_size
+        "ENC S_FMT: OUTPUT NV12 stride={} sizeimage={} / CAPTURE {} sizeimage={}",
+        input_stride, input_size, fourcc_name(coded_fourcc), output_size
     ));
     Ok((input_stride, input_size, output_size))
 }
@@ -2118,6 +2119,7 @@ pub(crate) unsafe fn configure_encoder_queues(
     req_base: &virtio_media::Buf,
     resp: &virtio_media::Buf,
     host_id: u32,
+    coded_fourcc: u32,
     pool_va: *mut u8,
     pool_size: usize,
     pool_budget: usize,
@@ -2131,7 +2133,7 @@ pub(crate) unsafe fn configure_encoder_queues(
         return Err(virtio_media::Error::PoolMissing);
     }
     let (input_stride, input_size, output_size) =
-        configure_encoder_formats(mmio, q0, req_base, resp, host_id, config, log)?;
+        configure_encoder_formats(mmio, q0, req_base, resp, host_id, coded_fourcc, config, log)?;
     // V4L2_CID_CODEC_BASE=0x00990900. Both controls are startup parameters.
     encoder_set_control(mmio,q0,req_base,resp,host_id,0x009909CE,
         if config.Flags&vmedia_abi::VM_ENCODER_CONFIG_CBR!=0{1}else{0},log)?;

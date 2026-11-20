@@ -2048,9 +2048,15 @@ unsafe fn ioctl_encoder_open(
         return (ST_BUFFER_TOO_SMALL, 0);
     }
     let open = ptr::read_unaligned(inp as *const vmedia_abi::VM_OPEN_IN);
-    if open.Kind != 1 || open.Codec != vmedia_abi::VM_OPEN_CODEC_H264 {
+    if open.Kind != 1 {
         return (ST_INVALID_PARAMETER, 0);
     }
+    let (coded_fourcc, codec_name) = match open.Codec {
+        vmedia_abi::VM_OPEN_CODEC_H264 | vmedia_abi::VM_OPEN_CODEC_HEVC => {
+            p1d::codec_fourcc(open.Codec)
+        }
+        _ => return (ST_INVALID_PARAMETER, 0),
+    };
     let (outp, olen) = match request_output(request, size_of::<vmedia_abi::VM_OPEN_OUT>()) {
         Ok(v) => v,
         Err(st) => return (st, 0),
@@ -2088,6 +2094,7 @@ unsafe fn ioctl_encoder_open(
     }
     // install() succeeded above and every user OPEN must have a WDF file.
     let _=live.encoder.bind_file(token,file as usize);
+    live.encoder.coded_fourcc = coded_fourcc;
     live.opens = live.opens.saturating_add(1);
     let out = vmedia_abi::VM_OPEN_OUT {
         SessionId: host_id,
@@ -2100,7 +2107,9 @@ unsafe fn ioctl_encoder_open(
         Reserved1: 0,
     };
     ptr::write_unaligned(outp as *mut vmedia_abi::VM_OPEN_OUT, out);
-    io_log_line("OPEN encoder: independent host owner created for H.264; encoding queues are not configured");
+    let mut line = virtio_media::LineBuf::new();
+    let _ = write!(line, "OPEN encoder: {} host session {}", codec_name, host_id);
+    io_log_line(line.as_str());
     (ST_SUCCESS, size_of::<vmedia_abi::VM_OPEN_OUT>())
 }
 
@@ -2154,6 +2163,7 @@ unsafe fn ioctl_encoder_config(
         &req,
         &resp,
         live.encoder.host_id,
+        live.encoder.coded_fourcc,
         live.io.pool_va,
         live.io.pool_len,
         live.io.pool_len / 2,
@@ -2169,7 +2179,7 @@ unsafe fn ioctl_encoder_config(
     }
     config = live.encoder_slot.negotiated_config();
     ptr::write_unaligned(outp as *mut vmedia_abi::VM_ENCODER_CONFIG, config);
-    io_log_line("ENC_CONFIG: NV12 OUTPUT/H264 CAPTURE queues MMAP'd and STREAMON; frame/packet IOCTL bridge pending");
+    io_log_line("ENC_CONFIG: OUTPUT and CAPTURE queues streaming");
     (ST_SUCCESS, size_of::<vmedia_abi::VM_ENCODER_CONFIG>())
 }
 
