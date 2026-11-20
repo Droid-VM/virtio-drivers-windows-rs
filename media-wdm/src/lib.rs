@@ -420,17 +420,33 @@ fn io_log_line(s: &str) {
     }
 }
 
+fn io_log_flush_due(len: usize, force: bool) -> bool {
+    force || len.saturating_sub(LAST_FLUSH_LEN.load(Ordering::Relaxed)) >= 4096
+}
+
 fn io_log_flush(device: wdf::WDFDEVICE, force: bool) {
-    let mut copy: Vec<u8> = Vec::with_capacity(IOLOG_CAP);
+    if !force {
+        let due = unsafe {
+            let irql = wdm::KeAcquireSpinLockRaiseToDpc(ptr::addr_of_mut!(IOLOG_LOCK));
+            let due = io_log_flush_due(IOLOG_LEN, false);
+            wdm::KeReleaseSpinLock(ptr::addr_of_mut!(IOLOG_LOCK), irql);
+            due
+        };
+        if !due {
+            return;
+        }
+    }
+
+    let mut copy: Vec<u8> = Vec::new();
+    if copy.try_reserve_exact(IOLOG_CAP).is_err() {
+        return;
+    }
     unsafe {
         let irql = wdm::KeAcquireSpinLockRaiseToDpc(ptr::addr_of_mut!(IOLOG_LOCK));
         let len = IOLOG_LEN;
-        if !force {
-            let last = LAST_FLUSH_LEN.load(Ordering::Relaxed);
-            if len <= last || len - last < 4096 {
-                wdm::KeReleaseSpinLock(ptr::addr_of_mut!(IOLOG_LOCK), irql);
-                return;
-            }
+        if !io_log_flush_due(len, force) {
+            wdm::KeReleaseSpinLock(ptr::addr_of_mut!(IOLOG_LOCK), irql);
+            return;
         }
         copy.resize(len, 0);
         let buf = ptr::addr_of_mut!(IOLOG_BUF) as *const u8;
