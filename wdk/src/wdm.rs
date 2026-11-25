@@ -437,11 +437,11 @@ impl<T: Send> KeTimer<T> {
             state.with_schedule(|schedule| {
                 let Some((period, deadline)) = schedule else { return };
                 let now = interrupt_time_100ns();
-                // Stay on the original cadence. Skip deadlines that have passed
-                // or are too close to the current flip to schedule meaningfully.
-                let earliest = now + *period / 2;
+                // Keep the next refresh if its deadline is still in the future.
+                // Advance past expired deadlines without replaying missed flips.
                 let next = *deadline + *period;
-                *deadline = next + earliest.saturating_sub(next).div_ceil(*period) * *period;
+                let expired = if now < next { 0 } else { (now - next) / *period + 1 };
+                *deadline = next + expired * *period;
                 unsafe { ExSetTimer(timer, -((*deadline - now) as i64), 0, null_mut()) };
             });
         }
