@@ -1333,6 +1333,7 @@ impl Adapter {
         if true {
 
         let flip_timer = FlipTimer::try_new(FlipTimerContext {
+            connected_targets: AtomicU32::new(Self::connected_target_mask(&display_modes)),
             timer_rate: refresh_rates.iter().copied().max().unwrap_or(60).max(1) as u8,
             refresh_rates,
             refresh_phases: [const { AtomicU64::new(0) }; 16],
@@ -2902,6 +2903,12 @@ impl Adapter {
         Ok(state.num_scanouts)
     }
 
+    fn connected_target_mask(displays: &[commands::DisplayOne; 16]) -> u32 {
+        displays.iter().enumerate().fold(0, |mask, (i, display)| {
+            mask | (u32::from(display.enabled != 0) << i)
+        })
+    }
+
     pub fn scanout_connected(&self, scanout: u32) -> Result<bool, NtStatus> {
         let state = check_state!(self)?;
         if scanout >= state.num_scanouts as u32 {
@@ -2912,11 +2919,9 @@ impl Adapter {
         // connected monitors. Query the host so disabled outputs do not become
         // phantom desktops, and subsequent status queries can observe hotplug.
         let displays = state.queue_handler.channel().get_display_info()?;
-        let mut connected_mask = 0u32;
-        for (index, display) in displays.iter().take(state.num_scanouts as usize).enumerate() {
-            if display.enabled != 0 {
-                connected_mask |= 1 << index;
-            }
+        let connected_mask = Self::connected_target_mask(&displays);
+        if let Some(timer) = &self.flip_timer {
+            timer.inner.connected_targets.store(connected_mask, Ordering::Release);
         }
         crate::bringup::record("ConnectedScanoutMask", connected_mask);
         Ok(displays[scanout as usize].enabled != 0)

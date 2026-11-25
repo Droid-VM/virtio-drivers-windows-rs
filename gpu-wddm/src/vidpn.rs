@@ -9,6 +9,7 @@ use core::{
         DerefMut,
     },
     sync::atomic::{
+        AtomicU32,
         AtomicU64,
         AtomicPtr,
         AtomicBool,
@@ -994,6 +995,7 @@ impl MonitorMode {
 }
 
 pub struct FlipTimerContext {
+    pub connected_targets: AtomicU32,
     pub refresh_rates: [u32; 16],
     pub refresh_phases: [AtomicU64; 16],
     pub timer_rate: u8,
@@ -1117,6 +1119,14 @@ impl FlipTimerContext {
         let vsync_enabled = self.vsync_enabled.load(Ordering::SeqCst);
         //info!("{}: vsync {:x} for alloc {}", function!(), Interrupt::VSync(scanouts));
         if vsync_enabled {
+            let connected = self.connected_targets.load(Ordering::Acquire);
+            for (target, addr) in scanouts.iter_mut().enumerate() {
+                if connected & (1 << target) == 0 {
+                    *addr = None;
+                }
+            }
+        }
+        if vsync_enabled && scanouts.iter().any(Option::is_some) {
             let _ = self.chan.dxgk_interface().notify_interrupt_synchronized(Interrupt::VSync(scanouts)).inspect_err(|e|
                 error!("{}: failed to notify about vsync: {:?}", function!(), e)
             );
