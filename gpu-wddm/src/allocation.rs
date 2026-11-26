@@ -649,11 +649,11 @@ fn merge_entries(a: &MemEntry, b: &MemEntry) -> Option<u32> {
 }
 
 impl Allocation {
-    pub fn new<I: Into<VirtioResource>>(id: NonZero<u32>, cmd: Option<AlignedBox<[u8]>>, info: I) -> Result<Self, NtStatus> {
+    pub fn new<I: Into<VirtioResource>>(id: NonZero<u32>, cmd: Option<AlignedBox<[u8]>>, info: I, backing_chunk: usize) -> Result<Self, NtStatus> {
         let resource = info.into();
         let guest_backing = match &resource {
             VirtioResource::Blob { mem, size, .. } if mem.contains(BlobMem::GUEST) =>
-                Some(Arc::try_new(crate::guest_backing::GuestBacking::new(*size)?)?),
+                Some(Arc::try_new(crate::guest_backing::GuestBacking::new(*size, backing_chunk)?)?),
             _ => None,
         };
 

@@ -13,6 +13,7 @@ use core::mem::ManuallyDrop;
 use virtio_drivers::device::gpu::commands::MemEntry;
 #[path = "guest_backing_layout.rs"]
 mod layout;
+pub(crate) use layout::{CHUNK_SIZE, host_chunk};
 
 static ALLOC_OK: AtomicU32 = AtomicU32::new(0);
 static CONTIG_FAIL: AtomicU32 = AtomicU32::new(0);
@@ -103,7 +104,7 @@ impl core::fmt::Debug for GuestBacking {
 }
 
 impl GuestBacking {
-    pub fn new(size: u64) -> Result<Self, NtStatus> {
+    pub fn new(size: u64, advertised_chunk: usize) -> Result<Self, NtStatus> {
         reap_exited_backings();
         // A 64 KiB-aligned start works with 4/16/64 KiB host pages. Vulkan/DXVK
         // commonly reports a 4 KiB-aligned allocation size, while the guest
@@ -123,7 +124,8 @@ impl GuestBacking {
         // whole-range search/reclaim on fragmented guest RAM. The chunked
         // path also supplies the MDL used for CPU mappings and teardown.
         if size >= 2 * 1024 * 1024 {
-            return Self::new_chunked(size);
+            let chunk = layout::allocation_chunk(size as usize, advertised_chunk, PAGE_SIZE as usize);
+            return Self::new_chunked(size, chunk);
         }
         let Some(raw) = NonNull::new(unsafe {
             MmAllocateContiguousMemory((size + ALIGN) as _,
@@ -131,7 +133,7 @@ impl GuestBacking {
         }) else {
             bringup::count("GuestBackingContigFailCount", &CONTIG_FAIL);
             record_alloc_failure(1, size);
-            return Self::new_chunked(size);
+            return Self::new_chunked(size, CHUNK_SIZE);
         };
         let physical = mm_get_physical_address(raw.as_ptr() as _);
         let offset = ((ALIGN - (physical & (ALIGN - 1))) & (ALIGN - 1)) as usize;
@@ -155,26 +157,29 @@ impl GuestBacking {
         Ok(backing)
     }
 
-    fn new_chunked(size: u64) -> Result<Self, NtStatus> {
-        const CHUNK: usize = layout::CHUNK_SIZE;
+    fn new_chunked(size: u64, chunk: usize) -> Result<Self, NtStatus> {
         // RESOURCE_CREATE_BLOB uses owned DMA storage for multi-page lists,
         // so large BOs need not fit all 64 KiB segments into one command page.
-        // The first attempt must stay nonblocking because this function is also
-        // reachable from allocation callbacks that may be latency-sensitive.
-        // CreateAllocation runs at PASSIVE_LEVEL, though, so a transiently
-        // fragmented page allocator can be retried with reclaim enabled before
-        // reporting a false GPU out-of-memory error to the UMD.
-        const FLAGS: u32 = MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS | MM_ALLOCATE_FULLY_REQUIRED;
+        // At PASSIVE_LEVEL large display buffers can reclaim pages on the
+        // initial request. A speculative NO_WAIT call can spend milliseconds
+        // searching for aligned segments only to repeat the search on retry.
+        let (flags, skip) = if chunk == PAGE_SIZE as usize {
+            (MM_ALLOCATE_FULLY_REQUIRED, 0)
+        } else {
+            (MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS | MM_ALLOCATE_FULLY_REQUIRED, chunk as i64)
+        };
+        let passive = unsafe { KeGetCurrentIrql() } as u32 == PASSIVE_LEVEL;
+        let no_wait = !passive || size < 2 * 1024 * 1024;
         let mut mdl = unsafe { MmAllocatePagesForMdlEx(
             LARGE_INTEGER { QuadPart: 0 }, LARGE_INTEGER { QuadPart: 0xFFFFFFFFFF },
-            LARGE_INTEGER { QuadPart: CHUNK as i64 }, size as _,
-            MEMORY_CACHING_TYPE::MmCached, FLAGS | MM_ALLOCATE_NO_WAIT,
+            LARGE_INTEGER { QuadPart: skip }, size as _,
+            MEMORY_CACHING_TYPE::MmCached, flags | if no_wait { MM_ALLOCATE_NO_WAIT } else { 0 },
         ) };
-        if mdl.is_null() && unsafe { KeGetCurrentIrql() } as u32 <= PASSIVE_LEVEL {
+        if mdl.is_null() && passive && no_wait {
             mdl = unsafe { MmAllocatePagesForMdlEx(
                 LARGE_INTEGER { QuadPart: 0 }, LARGE_INTEGER { QuadPart: 0xFFFFFFFFFF },
-                LARGE_INTEGER { QuadPart: CHUNK as i64 }, size as _,
-                MEMORY_CACHING_TYPE::MmCached, FLAGS,
+                LARGE_INTEGER { QuadPart: skip }, size as _,
+                MEMORY_CACHING_TYPE::MmCached, flags,
             ) };
         }
         if mdl.is_null() {
@@ -191,14 +196,14 @@ impl GuestBacking {
         if unsafe { (*mdl).ByteCount as u64 != size || (*mdl).ByteOffset != 0 } {
             return Err(NtStatus(STATUS::INVALID_DEVICE_STATE));
         }
-        backing.entries.try_reserve_exact(size as usize / CHUNK)?;
+        backing.entries.try_reserve_exact(size as usize / chunk)?;
         let pages = backing.mdl.physical_pages();
-        if !layout::valid_chunks(pages, size as usize, PAGE_SIZE as usize) {
+        if !layout::valid_chunks(pages, size as usize, PAGE_SIZE as usize, chunk) {
             return Err(NtStatus(STATUS::INVALID_DEVICE_STATE));
         }
-        for chunk in pages.chunks_exact(CHUNK / PAGE_SIZE as usize) {
-            let addr = chunk[0] * PAGE_SIZE as u64;
-            backing.entries.push(MemEntry { addr, length: CHUNK as u32, _padding: 0 });
+        for segment in pages.chunks_exact(chunk / PAGE_SIZE as usize) {
+            let addr = segment[0] * PAGE_SIZE as u64;
+            backing.entries.push(MemEntry { addr, length: chunk as u32, _padding: 0 });
         }
         backing.physical = backing.entries[0].addr;
         bringup::count("GuestBackingChunkOkCount", &CHUNK_OK);

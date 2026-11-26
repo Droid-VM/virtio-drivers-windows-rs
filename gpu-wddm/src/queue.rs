@@ -1720,6 +1720,7 @@ impl FenceSubmission {
 }
 
 struct GpuData {
+    backing_chunk: AtomicU32,
     guest_alloc_supported: bool,
     boot_pool: Option<crate::boot_pool::BootPool>,
     /// BlobHost3D segment size (DROIDVM_VRAM_BUDGET), or HOST3D_DEFAULT.
@@ -1767,6 +1768,7 @@ impl GpuData {
 
         init!(Self {
             guest_alloc_supported,
+            backing_chunk: AtomicU32::new(crate::guest_backing::CHUNK_SIZE as u32),
             boot_pool,
             host3d_budget,
             interface,
@@ -2015,6 +2017,8 @@ impl GpuChannel {
 
     pub fn supports_guest_alloc(&self) -> bool { self.data.guest_alloc_supported }
 
+    pub fn backing_chunk(&self) -> usize { self.data.backing_chunk.load(Ordering::Relaxed) as usize }
+
     fn next_fence(&self) -> u64 {
         self.data.fence.next_fence()
     }
@@ -2139,7 +2143,11 @@ impl GpuChannel {
         let hdr: commands::CtrlHeader = commands::CtrlHeader::read_from_prefix(output.as_ref()).unwrap().0;
         map_virtio_error!(hdr.check_type(commands::Command::OK_CAPSET))?;
 
-        output.into_boxed(size_of::<commands::CtrlHeader>())
+        let bytes = output.into_boxed(size_of::<commands::CtrlHeader>())?;
+        if matches!(id, CapsetId::Drm) {
+            self.data.backing_chunk.store(crate::guest_backing::host_chunk(&bytes) as u32, Ordering::Relaxed);
+        }
+        Ok(bytes)
     }
 
     pub fn get_display_info(&self) -> Result<[commands::DisplayOne; 16], NtStatus> {

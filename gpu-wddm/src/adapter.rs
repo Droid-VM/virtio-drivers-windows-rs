@@ -2600,7 +2600,7 @@ impl Adapter {
                     existing
                 } else {
                     let resource_id = chan.next_resource_id().ok_or(STATUS::NO_MEMORY)?;
-                    Arc::try_new(Allocation::new(resource_id, submit_3d, *alloc_blob)?)?
+                    Arc::try_new(Allocation::new(resource_id, submit_3d, *alloc_blob, chan.backing_chunk())?)?
                 };
                 //debug!("{}: allocated blob: {:?}", function!(), allocation);
 
@@ -2653,7 +2653,7 @@ impl Adapter {
                     }
                 };
 
-                let allocation_value = match Allocation::new(resource_id, submit_3d, *alloc_3d) {
+                let allocation_value = match Allocation::new(resource_id, submit_3d, *alloc_3d, chan.backing_chunk()) {
                     Ok(value) => value,
                     Err(status) => {
                         crate::bringup::record("Alloc3dNewFail", status.0.to_u32());
@@ -2716,7 +2716,7 @@ impl Adapter {
                     return Err(NtStatus(STATUS::INVALID_PARAMETER));
                 }
                 let resource_id = chan.next_resource_id().ok_or(STATUS::NO_MEMORY)?;
-                let allocation = Arc::try_new(Allocation::new(resource_id, None, VirtioResource::Sysmem { size: sysmem.size })?)?;
+                let allocation = Arc::try_new(Allocation::new(resource_id, None, VirtioResource::Sysmem { size: sysmem.size }, chan.backing_chunk())?)?;
                 crate::bringup::record("AllocSysmem", sysmem.size as u32);
 
                 // dxgkrnl rejects an allocation with no residency segment:
