@@ -2257,9 +2257,9 @@ impl GpuChannel {
         Ok(resource_id)
     }
 
-    pub fn context_attach_resource(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>) -> Result<(), NtStatus> {
+    pub fn context_attach_resource(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>, ring: Option<u8>) -> Result<(), NtStatus> {
         let cmd = commands::CtxResource {
-            header: self.new_header(commands::Command::CTX_ATTACH_RESOURCE, true, Some(ctx_id), None),
+            header: self.new_header(commands::Command::CTX_ATTACH_RESOURCE, true, Some(ctx_id), ring),
             resource_id: res_id.get(),
             _padding: 0,
         };
@@ -2281,9 +2281,9 @@ impl GpuChannel {
         )
     }
 
-    pub fn resource_create_blob(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>, blob_id: u64, mem: BlobMem, flags: BlobFlag, size: u64, entries: &[commands::MemEntry]) -> Result<(), NtStatus> {
+    pub fn resource_create_blob(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>, blob_id: u64, mem: BlobMem, flags: BlobFlag, size: u64, entries: &[commands::MemEntry], ring: Option<u8>) -> Result<(), NtStatus> {
         let cmd = commands::ResourceCreateBlob {
-            header: self.new_header(commands::Command::RESOURCE_CREATE_BLOB, true, Some(ctx_id), None),
+            header: self.new_header(commands::Command::RESOURCE_CREATE_BLOB, true, Some(ctx_id), ring),
             resource_id: res_id.get(),
             blob_mem: mem.bits(),
             blob_flags: flags.bits(),

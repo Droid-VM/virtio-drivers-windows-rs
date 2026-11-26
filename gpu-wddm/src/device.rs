@@ -135,7 +135,7 @@ impl QueryBuffer {
 
         let id = device.chan.resource_create_3d(&alloc_3d)?;
         let query = Self { id, buf: core::mem::ManuallyDrop::new(buf), chan: device.chan.clone() };
-        device.chan.context_attach_resource(ctx_id, id)?;
+        device.chan.context_attach_resource(ctx_id, id, None)?;
 
         let mut cmd_data = [0u8; size_of::<commands::ResourceAttachBacking>() + size_of::<commands::MemEntry>()];
         assert_eq!(Command::attach_backing_dma_len(1), size_of_val(&cmd_data));
@@ -1174,8 +1174,10 @@ impl Device {
     }
 
     fn context_attach_resource_internal(&self, res_id: NonZero<u32>, shadow_virgl: bool) -> Result<(), NtStatus> {
-        let context_id = self.context_internal(shadow_virgl).ok_or(STATUS::REINITIALIZATION_NEEDED)?.0;
-        self.chan.context_attach_resource(context_id, res_id)
+        let (context_id, capset) = self.context_internal(shadow_virgl).ok_or(STATUS::REINITIALIZATION_NEEDED)?;
+        // Native DRM ring 0 completes after the host processes the control command.
+        let ring = (capset == CapsetId::Drm).then_some(0);
+        self.chan.context_attach_resource(context_id, res_id, ring)
     }
 
     fn context_detach_resource_internal(&self, res_id: NonZero<u32>, shadow_virgl: bool) -> Result<(), NtStatus> {
@@ -1189,7 +1191,7 @@ impl Device {
 
     pub fn context_attach_virgl(&self, res_id: NonZero<u32>) -> Result<(), NtStatus> {
         let context_id = self.ensure_virgl_context()?.0;
-        self.chan.context_attach_resource(context_id, res_id)
+        self.chan.context_attach_resource(context_id, res_id, None)
     }
 
     pub fn context_detach_resource(&self, res_id: NonZero<u32>, has_virgl: bool) -> Result<(), NtStatus> {
@@ -1216,8 +1218,9 @@ impl Device {
     }
 
     pub fn context_create_blob(&self, res_id: NonZero<u32>, blob_id: u64, mem: BlobMem, flags: BlobFlag, size: u64, entries: &[virtio_drivers::device::gpu::commands::MemEntry]) -> Result<(), NtStatus> {
-        let ctx_id = self.context_internal(false).ok_or(STATUS::REINITIALIZATION_NEEDED)?.0;
-        self.chan.resource_create_blob(ctx_id, res_id, blob_id, mem, flags, size, entries)
+        let (ctx_id, capset) = self.context_internal(false).ok_or(STATUS::REINITIALIZATION_NEEDED)?;
+        let ring = (capset == CapsetId::Drm).then_some(0);
+        self.chan.resource_create_blob(ctx_id, res_id, blob_id, mem, flags, size, entries, ring)
     }
 
     pub fn context_map_blob(&self, res_id: NonZero<u32>, size: u64) -> Result<(offset_allocator::Allocation, u64, u32), NtStatus> {
