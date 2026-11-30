@@ -19,6 +19,9 @@
 
 use super::*;
 
+#[path = "p1d_owned.rs"]
+pub(crate) mod owned;
+
 pub(crate) const EVENT_DMA_LEN: usize =
     virtio_media::EVENT_COUNT as usize * virtio_media::EVENT_CAP;
 
@@ -189,7 +192,18 @@ impl Drop for EventDma {
 
 pub(crate) const MAX_CAPTURE_BUFS: usize = 32;
 pub(crate) const MAX_OUTPUT_BUFS: usize = 8;
-pub(crate) const CAPTURE_BUFS: u32 = 32;
+/// How many CAPTURE buffers a session asks for (before the two reserved for
+/// OUTPUT are taken off: the ask is `min(CAPTURE_BUFS, pool / frame) - 2`).
+///
+/// 2026-11-27: was 32.  Every buffer costs three round trips to the host during
+/// session setup (QUERYBUF, MMAP, QBUF), about 0.6 ms each on Gunyah, so thirty
+/// buffers were more than half of the 86-122 ms the first access unit took -- time
+/// in which a browser's clock runs and its first frames go late.  The decode path
+/// in use hands the client one picture at a time and takes each buffer back
+/// before the next (MAP_FRAME / RELEASE_FRAME), and the host asks for at least
+/// four; eight (six after the OUTPUT reserve) leaves room for a few pictures in
+/// flight.  A build that turns the multi-picture pipeline on may want more.
+pub(crate) const CAPTURE_BUFS: u32 = 8;
 /// 1.0.0.20 / E173: never ask for fewer than this, even when the pool budget is
 /// tiny.  A decode queue shorter than two buffers cannot pipeline one frame
 /// while the client holds another, so failing is better than granting one.
@@ -263,6 +277,24 @@ pub(crate) struct SessionConfig {
     /// the evidence; logging every DQBUF would fill the 64 KiB ring too fast).
     pub(crate) dqb_cap_logged: u8,
     pub(crate) dqb_out_logged: u8,
+    /// OWNED-CAPTURE: the session was prepared for the client's own picture
+    /// buffers (`p1d_owned.rs`): only the bitstream queue exists until ATTACH.
+    pub(crate) owned: bool,
+    /// OWNED-CAPTURE: the client's buffers are locked, queued and streaming.
+    pub(crate) owned_ready: bool,
+    /// OWNED-CAPTURE: the host announced the picture layout (`SOURCE_CHANGE`).
+    pub(crate) src_change: bool,
+    /// OWNED-CAPTURE: the host took the display-delay control (decode order).
+    pub(crate) decode_order: bool,
+    /// OWNED-CAPTURE: bit i set while picture buffer i is with the client.
+    pub(crate) owned_out: u32,
+    /// OWNED-CAPTURE: the first attached buffer that has not been queued yet
+    /// (`capture_count` once all are): ATTACH queues only what the decoder needs
+    /// to begin, `owned::top_up` the rest, a few with each access unit.
+    pub(crate) owned_next: u32,
+    /// OWNED-CAPTURE: the session slot's table of attached buffers (not owned
+    /// here: `owned::release` clears it before the table goes).
+    pub(crate) own: *mut owned::OwnedTable,
 }
 
 impl SessionConfig {
@@ -303,6 +335,13 @@ impl SessionConfig {
         field!(stop_failed, false);
         field!(dqb_cap_logged, 0);
         field!(dqb_out_logged, 0);
+        field!(owned, false);
+        field!(owned_ready, false);
+        field!(src_change, false);
+        field!(decode_order, false);
+        field!(owned_out, 0);
+        field!(owned_next, 0);
+        field!(own, ptr::null_mut());
     }
 
     pub(crate) const fn empty() -> Self {
@@ -335,6 +374,13 @@ impl SessionConfig {
             stop_failed: false,
             dqb_cap_logged: 0,
             dqb_out_logged: 0,
+            owned: false,
+            owned_ready: false,
+            src_change: false,
+            decode_order: false,
+            owned_out: 0,
+            owned_next: 0,
+            own: ptr::null_mut(),
         }
     }
 }
@@ -618,6 +664,15 @@ impl Io {
             len: RESP_CAP,
         }
     }
+
+    /// OWNED-CAPTURE: where a QBUF with a scatter list is written (`BIG_REQ_OFF`).
+    pub(crate) fn big_req(&self) -> virtio_media::Buf {
+        virtio_media::Buf {
+            va: unsafe { self.dma.va.add(BIG_REQ_OFF) },
+            pa: self.dma.pa + BIG_REQ_OFF as u64,
+            len: BIG_REQ_CAP,
+        }
+    }
 }
 
 /// SESSION-OWNERSHIP (1.0.0.24): **one decoder session** and everything that
@@ -668,6 +723,9 @@ pub(crate) struct SessionSlot {
     /// Completions of this session that the other session's pump delivered here
     /// (evidence for the dual-session run).
     pub(crate) routed: u32,
+    /// OWNED-CAPTURE: the client's picture buffers, locked (none, or one table).
+    /// Dropping the table unlocks the pages.
+    pub(crate) owned: Vec<owned::OwnedTable>,
 }
 
 impl SessionSlot {
@@ -700,6 +758,7 @@ impl SessionSlot {
         field!(rejects, 0);
         field!(event_err, 0);
         field!(routed, 0);
+        field!(owned, Vec::new());
     }
 
     pub(crate) fn empty() -> Self {
@@ -719,6 +778,7 @@ impl SessionSlot {
             rejects: 0,
             event_err: 0,
             routed: 0,
+            owned: Vec::new(),
         }
     }
 
@@ -726,6 +786,9 @@ impl SessionSlot {
     /// MUNMAP) is the caller's job; this only drops the bookkeeping the next
     /// OPEN must not inherit.
     pub(crate) fn clear(&mut self) {
+        // OWNED-CAPTURE: the host session is gone (every caller closes it first),
+        // so the client's pages can be unlocked.
+        owned::release(&mut self.owned, &mut self.cfg);
         self.open = false;
         self.file_object = 0;
         self.host_id = 0;
@@ -1450,6 +1513,11 @@ pub(crate) unsafe fn requeue_capture(
     index: usize,
     log: &mut dyn virtio_media::Log,
 ) {
+    if !cfg.own.is_null() {
+        // OWNED-CAPTURE: the buffer is the client's memory; it goes back with
+        // its scatter list, not with a pool offset.
+        return owned::requeue(mmio, q0, resp, session_id, cfg, index, log);
+    }
     let bit = 1u32 << index.min(31);
     match qbuf(
         mmio,
@@ -1648,10 +1716,27 @@ unsafe fn free_queue(
     what: &str,
     log: &mut dyn virtio_media::Log,
 ) {
+    free_queue_of(mmio, q, req_base, resp, session_id, type_, virtio_media::V4L2_MEMORY_MMAP, what, log)
+}
+
+/// `REQBUFS(type, 0)` for a queue of `memory` buffers (OWNED-CAPTURE frees a
+/// `USERPTR` queue).
+#[allow(clippy::too_many_arguments)]
+unsafe fn free_queue_of(
+    mmio: &mut Kmmio,
+    q: &mut virtio_media::Queue,
+    req_base: &virtio_media::Buf,
+    resp: &virtio_media::Buf,
+    session_id: u32,
+    type_: u32,
+    memory: u32,
+    what: &str,
+    log: &mut dyn virtio_media::Log,
+) {
     let mut rb = [0u8; virtio_media::V4L2_REQBUFS_SIZE];
     virtio_media::write_u32(&mut rb, 0, 0);
     virtio_media::write_u32(&mut rb, 4, type_);
-    virtio_media::write_u32(&mut rb, 8, virtio_media::V4L2_MEMORY_MMAP);
+    virtio_media::write_u32(&mut rb, 8, memory);
     let mut out = [0u8; 256];
     match do_ioctl(
         mmio, q, req_base, resp, session_id, virtio_media::V4L2_IOCTL_REQBUFS, &rb, &mut out, log,
@@ -1743,13 +1828,14 @@ pub(crate) unsafe fn rollback_configure(
     );
     // Mappings first: while one exists the host must keep its pool range.
     let released = release_mappings(mmio, q0, req_base, resp, cfg, log);
-    free_queue(
+    free_queue_of(
         mmio,
         q0,
         req_base,
         resp,
         session_id,
         virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+        if cfg.owned { owned::V4L2_MEMORY_USERPTR } else { virtio_media::V4L2_MEMORY_MMAP },
         "CAPTURE",
         log,
     );
@@ -2264,16 +2350,24 @@ pub(crate) unsafe fn configure_and_send(
     height: u32,
     bitstream: &[u8],
     drain: bool,
+    owned: bool,
     cfg: &mut SessionConfig,
     log: &mut dyn virtio_media::Log,
 ) -> Result<vmedia_abi::VM_SEND_OUT, virtio_media::Error> {
     match configure_and_send_inner(
         mmio, q0, req_base, resp, pool_va, pool_size, pool_budget, session_id, codec,
-        width, height, bitstream, drain, cfg, log,
+        width, height, bitstream, drain, owned, cfg, log,
     ) {
         Ok(v) => Ok(v),
         Err(e) => {
             if cfg.stop_failed { return Err(e); } // AU accepted: preserve state, never rollback/replay.
+            if cfg.decode_order {
+                // OWNED-CAPTURE: the session will be configured again without the
+                // direct back end's precondition, so the host must forget it.
+                let _ = owned::set_decode_order(mmio, q0, req_base, resp, session_id, false, log);
+                cfg.decode_order = false;
+            }
+            cfg.owned = false;
             vlog(
                 log,
                 format_args!(
@@ -2302,6 +2396,7 @@ unsafe fn configure_and_send_inner(
     height: u32,
     bitstream: &[u8],
     drain: bool,
+    owned: bool,
     cfg: &mut SessionConfig,
     log: &mut dyn virtio_media::Log,
 ) -> Result<vmedia_abi::VM_SEND_OUT, virtio_media::Error> {
@@ -2311,7 +2406,12 @@ unsafe fn configure_and_send_inner(
         vlog(log, format_args!("SEND: bad geometry {}x{}", width, height));
         return Err(virtio_media::Error::DeviceStatus(0));
     }
-    if bitstream.is_empty() || bitstream.len() > u32::MAX as usize {
+    // PREPARE (2026-11-27): an empty `bitstream` means "configure only".  The SEND
+    // handler never passes one (it refuses Size 0), so this is VM_IOCTL_PREPARE:
+    // everything below runs except the copy into output[0] and its QBUF, and the
+    // session ends up streaming with every OUTPUT buffer free.
+    let prepare_only = bitstream.is_empty();
+    if bitstream.len() > u32::MAX as usize || (prepare_only && drain) || (owned && !prepare_only) {
         return Err(virtio_media::Error::DeviceStatus(0));
     }
     // 1.0.0.12: the caller hands us the live cfg (already emptied) and we fill it
@@ -2390,299 +2490,316 @@ unsafe fn configure_and_send_inner(
         return Err(virtio_media::Error::BitstreamTooLarge(bitstream.len(), output_sizeimage));
     }
 
-    // ---- CAPTURE format: NV12, or P010 for a HEVC Main10 session ----------
-    //
-    // HEVC-MAIN10 (1.0.0.21): a Main10 session wants a 10-bit capture queue, so
-    // it asks S_FMT CAPTURE for V4L2_PIX_FMT_P010 first and only accepts an
-    // answer that *is* P010.  Everything else falls back to the pre-1.0.0.21
-    // NV12 request, and the reason is logged, because the two outcomes are not
-    // equivalent: P010 carries 10 bits per sample, NV12 carries 8 and the picture
-    // loses the two low bits.  A fallback must never fail the session -- the host
-    // is allowed to offer NV12 only, which is exactly what the crosvm
-    // virtio-media decoder behind the tablet does today ("CAPTURE is always
-    // NV12", host-ref video_decoder.rs:1666/1714).  Only a refused NV12 request
-    // is fatal, as it was before.
-    //
-    // sizeimage/stride follow the fourcc that was *accepted*: a P010 row is
-    // width * 2 bytes, so the whole geometry (tight frame, row copy) doubles.
-    let requested_depth = codec_bit_depth(codec);
-    let requested_p010 = requested_depth >= 10;
-    let mut capture_fourcc = virtio_media::V4L2_PIX_FMT_NV12;
-    let candidates: &[u32] = if requested_p010 {
-        &[virtio_media::V4L2_PIX_FMT_P010, virtio_media::V4L2_PIX_FMT_NV12]
-    } else {
-        &[virtio_media::V4L2_PIX_FMT_NV12]
-    };
-    for (index, want) in candidates.iter().enumerate() {
-        let last = index + 1 == candidates.len();
-        build_fmt(
-            &mut fmt,
-            virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-            width,
-            height,
-            *want,
-            0,
-            width.saturating_mul(capture_bytes_per_sample(*want)),
-        );
-        match do_ioctl(
-            mmio, q0, req_base, resp, session_id, virtio_media::V4L2_IOCTL_S_FMT, &fmt, &mut out, log,
-        ) {
-            Ok(_) => {
-                log_fmt(
-                    if *want == virtio_media::V4L2_PIX_FMT_P010 {
-                        "S_FMT CAPTURE (P010 request)"
-                    } else {
-                        "S_FMT CAPTURE"
-                    },
-                    &out,
-                    log,
-                );
-                let accepted = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_PIXELFORMAT);
-                if accepted == *want {
-                    capture_fourcc = accepted;
-                    break;
-                }
-                let mut line = virtio_media::LineBuf::new();
-                let _ = write!(
-                    line,
-                    "S_FMT CAPTURE: asked 0x{:08X} ({}), device answered 0x{:08X} ({}); {}",
-                    *want,
-                    capture_fourcc_name(*want),
-                    accepted,
-                    capture_fourcc_name(accepted),
-                    if last {
-                        "no 8-bit NV12 queue either -> failing the configure"
-                    } else {
-                        "falling back to V4L2_PIX_FMT_NV12 (8-bit capture)"
-                    }
-                );
-                vlog(log, format_args!("{}", line.as_str()));
-                if last {
-                    return Err(virtio_media::Error::DeviceStatus(0));
-                }
-            }
-            Err(e) => {
-                let mut line = virtio_media::LineBuf::new();
-                let _ = write!(
-                    line,
-                    "S_FMT CAPTURE: {} request (0x{:08X}) refused: {}; {}",
-                    capture_fourcc_name(*want),
-                    *want,
-                    e.text(),
-                    if last {
-                        "the CAPTURE queue cannot be configured -> failing the configure"
-                    } else {
-                        "falling back to V4L2_PIX_FMT_NV12 (8-bit capture)"
-                    }
-                );
-                vlog(log, format_args!("{}", line.as_str()));
-                if last {
-                    return Err(virtio_media::Error::DeviceStatus(0));
-                }
-            }
-        }
-    }
-    if requested_p010 && capture_fourcc != virtio_media::V4L2_PIX_FMT_P010 {
-        // One line that says what a Main10 session really got.  It is not an
-        // error (the fallback is a supported outcome), but it is the number that
-        // explains an 8-bit-looking picture on a 10-bit asset.
-        let mut line = virtio_media::LineBuf::new();
-        let _ = write!(
-            line,
-            "S_FMT CAPTURE: HEVC Main10 session on an 8-bit capture queue ({}): the host did not take P010, so the decoded picture is 8-bit and the UMD expands it into its P010 surface (b<<8) -- true 10-bit needs a host (virtio-media) that offers V4L2_PIX_FMT_P010",
-            capture_fourcc_name(capture_fourcc)
-        );
-        vlog(log, format_args!("{}", line.as_str()));
-    }
-    let mut capture_sizeimage = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_SIZEIMAGE);
-    let mut capture_stride = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_BYTESPERLINE);
-    cfg.width = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_WIDTH);
-    cfg.height = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_HEIGHT);
-    let negotiated_bps = capture_bytes_per_sample(capture_fourcc);
-    let negotiated_row_bytes = cfg.width.saturating_mul(negotiated_bps);
-    if capture_sizeimage == 0 {
-        capture_sizeimage = negotiated_row_bytes * cfg.height * 3 / 2;
-    }
-    if capture_stride == 0 {
-        capture_stride = negotiated_row_bytes;
-    }
-    cfg.capture_fourcc = capture_fourcc;
-    cfg.capture_bit_depth = negotiated_bps * 8;
-    cfg.capture_sizeimage = capture_sizeimage;
-    cfg.capture_stride = capture_stride;
-    cfg.output_sizeimage = output_sizeimage;
-    vlog(
-        log,
-        format_args!(
-            "S_FMT CAPTURE negotiated: {} ({}-bit, {} bytes/sample) {}x{} stride={} sizeimage={} (row {} B)",
-            capture_fourcc_name(capture_fourcc),
-            cfg.capture_bit_depth,
-            negotiated_bps,
-            cfg.width,
-            cfg.height,
-            capture_stride,
-            capture_sizeimage,
-            negotiated_row_bytes
-        ),
-    );
-
-    // ---- capture queue (MMAP, from the media_host pool) ------------------
-    //
-    // 1.0.0.20 / E173: ask for what the pool can actually hold.
-    //
-    // The `media_host` pool is one budget shared by every session (64 MiB on the
-    // current VMM) and a frame is allocated at the height the UMD asked for:
-    // H.264/VP9 come out 1920x1088 (3,133,440 B) but AV1/HEVC are 1920x1152
-    // (3,317,760 B).  Twenty of the latter plus the two OUTPUT buffers is
-    // 69,672,960 B -- 2.4 MiB over the pool -- so `REQBUFS(20)` answered ENOMEM,
-    // and so did every retry (16/12/8/6/4/2): the request that failed had already
-    // left the host's queue holding the buffers it could allocate, and nothing
-    // gave them back.  That is what poisoned the device for the rest of the boot
-    // (E172: AV1 -> 616 x err=1450, then H.264 720p -> 574 x err=1450).
-    //
-    // So: ask = min(20, pool/sizeimage - 2), never below 2.  The two reserved
-    // frames cover the OUTPUT queue (2 x ~sizeimage/2); at 1920x1152 this is
-    // 64 MiB / 3,317,760 = 20 -> 18, i.e. 59.7 MiB + 3.2 MiB of OUTPUT.
-    // Every refusal below is followed by `REQBUFS(0)` on the same queue, so the
-    // attempts cannot accumulate; a failure that survives all of them calls
-    // `rollback_configure` from the `configure_and_send` wrapper.
-    let frame_capacity = if capture_sizeimage == 0 {
-        CAPTURE_BUFS
-    } else {
-        core::cmp::min(CAPTURE_BUFS, (pool_budget as u64 / capture_sizeimage as u64) as u32)
-    };
-    let budget_ask = core::cmp::max(MIN_CAPTURE_BUFS, frame_capacity.saturating_sub(OUTPUT_BUFS));
-    vlog(
-        log,
-        format_args!(
-            "REQBUFS CAPTURE budget: pool={} B ({} MiB), this session's share={} B, sizeimage={} B -> {} frame(s) fit, {} reserved for OUTPUT -> ask={}",
-            pool_size,
-            pool_size >> 20,
-            pool_budget,
-            capture_sizeimage,
-            frame_capacity,
-            OUTPUT_BUFS,
-            budget_ask
-        ),
-    );
     let mut rb = [0u8; virtio_media::V4L2_REQBUFS_SIZE];
     let mut capture_count = 0u32;
-    let mut tried: u32 = 0;
-    for ask in [budget_ask, 16, 12, 8, 6, 4, 2] {
-        if ask == 0 || ask > budget_ask {
-            continue;
-        }
-        virtio_media::write_u32(&mut rb, 0, ask);
-        virtio_media::write_u32(&mut rb, 4, virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-        virtio_media::write_u32(&mut rb, 8, virtio_media::V4L2_MEMORY_MMAP);
-        match do_ioctl(
-            mmio, q0, req_base, resp, session_id, virtio_media::V4L2_IOCTL_REQBUFS, &rb, &mut out, log,
-        ) {
-            Ok(_) => {
-                let granted = virtio_media::read_u32(&out, 0);
-                vlog(
-                    log,
-                    format_args!(
-                        "REQBUFS CAPTURE: asked {} granted {} (sizeimage={} stride={} pool={} B, budget ask {})",
-                        ask, granted, capture_sizeimage, capture_stride, pool_size, budget_ask
-                    ),
-                );
-                if granted > 0 && granted as usize <= MAX_CAPTURE_BUFS {
-                    capture_count = granted;
-                    break;
+    if owned {
+        // OWNED-CAPTURE: the picture queue is the client's to bring, after the
+        // host has parsed the stream and said what layout it decodes into
+        // (WAIT_FORMAT, ATTACH_CAPTURE).  Ask for a picture per access unit
+        // now, between S_FMT(OUTPUT) and STREAMON(OUTPUT), where the host takes
+        // the control.
+        cfg.owned = true;
+        cfg.decode_order = owned::set_decode_order(mmio, q0, req_base, resp, session_id, true, log);
+        cfg.capture_fourcc = virtio_media::V4L2_PIX_FMT_NV12;
+        cfg.capture_bit_depth = 8;
+        cfg.capture_sizeimage = 0;
+        cfg.capture_stride = 0;
+        cfg.output_sizeimage = output_sizeimage;
+        cfg.capture_count = 0;
+    } else {
+        // ---- CAPTURE format: NV12, or P010 for a HEVC Main10 session ----------
+        //
+        // HEVC-MAIN10 (1.0.0.21): a Main10 session wants a 10-bit capture queue, so
+        // it asks S_FMT CAPTURE for V4L2_PIX_FMT_P010 first and only accepts an
+        // answer that *is* P010.  Everything else falls back to the pre-1.0.0.21
+        // NV12 request, and the reason is logged, because the two outcomes are not
+        // equivalent: P010 carries 10 bits per sample, NV12 carries 8 and the picture
+        // loses the two low bits.  A fallback must never fail the session -- the host
+        // is allowed to offer NV12 only, which is exactly what the crosvm
+        // virtio-media decoder behind the tablet does today ("CAPTURE is always
+        // NV12", host-ref video_decoder.rs:1666/1714).  Only a refused NV12 request
+        // is fatal, as it was before.
+        //
+        // sizeimage/stride follow the fourcc that was *accepted*: a P010 row is
+        // width * 2 bytes, so the whole geometry (tight frame, row copy) doubles.
+        let requested_depth = codec_bit_depth(codec);
+        let requested_p010 = requested_depth >= 10;
+        let mut capture_fourcc = virtio_media::V4L2_PIX_FMT_NV12;
+        let candidates: &[u32] = if requested_p010 {
+            &[virtio_media::V4L2_PIX_FMT_P010, virtio_media::V4L2_PIX_FMT_NV12]
+        } else {
+            &[virtio_media::V4L2_PIX_FMT_NV12]
+        };
+        for (index, want) in candidates.iter().enumerate() {
+            let last = index + 1 == candidates.len();
+            build_fmt(
+                &mut fmt,
+                virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                width,
+                height,
+                *want,
+                0,
+                width.saturating_mul(capture_bytes_per_sample(*want)),
+            );
+            match do_ioctl(
+                mmio, q0, req_base, resp, session_id, virtio_media::V4L2_IOCTL_S_FMT, &fmt, &mut out, log,
+            ) {
+                Ok(_) => {
+                    log_fmt(
+                        if *want == virtio_media::V4L2_PIX_FMT_P010 {
+                            "S_FMT CAPTURE (P010 request)"
+                        } else {
+                            "S_FMT CAPTURE"
+                        },
+                        &out,
+                        log,
+                    );
+                    let accepted = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_PIXELFORMAT);
+                    if accepted == *want {
+                        capture_fourcc = accepted;
+                        break;
+                    }
+                    let mut line = virtio_media::LineBuf::new();
+                    let _ = write!(
+                        line,
+                        "S_FMT CAPTURE: asked 0x{:08X} ({}), device answered 0x{:08X} ({}); {}",
+                        *want,
+                        capture_fourcc_name(*want),
+                        accepted,
+                        capture_fourcc_name(accepted),
+                        if last {
+                            "no 8-bit NV12 queue either -> failing the configure"
+                        } else {
+                            "falling back to V4L2_PIX_FMT_NV12 (8-bit capture)"
+                        }
+                    );
+                    vlog(log, format_args!("{}", line.as_str()));
+                    if last {
+                        return Err(virtio_media::Error::DeviceStatus(0));
+                    }
                 }
-                // A zero grant is the same poisoned-queue case as an errno: free
-                // whatever the host allocated anyway before trying smaller.
-                free_queue(
-                    mmio,
-                    q0,
-                    req_base,
-                    resp,
-                    session_id,
-                    virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-                    "CAPTURE",
-                    log,
-                );
-            }
-            Err(e) => {
-                vlog(
-                    log,
-                    format_args!("REQBUFS CAPTURE: asked {} refused: {}", ask, e.text()),
-                );
-                // E173: the refused request may have left the host queue holding
-                // the buffers it managed to allocate before the pool ran out.
-                // Give them back before the next (smaller) attempt.
-                free_queue(
-                    mmio,
-                    q0,
-                    req_base,
-                    resp,
-                    session_id,
-                    virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-                    "CAPTURE",
-                    log,
-                );
+                Err(e) => {
+                    let mut line = virtio_media::LineBuf::new();
+                    let _ = write!(
+                        line,
+                        "S_FMT CAPTURE: {} request (0x{:08X}) refused: {}; {}",
+                        capture_fourcc_name(*want),
+                        *want,
+                        e.text(),
+                        if last {
+                            "the CAPTURE queue cannot be configured -> failing the configure"
+                        } else {
+                            "falling back to V4L2_PIX_FMT_NV12 (8-bit capture)"
+                        }
+                    );
+                    vlog(log, format_args!("{}", line.as_str()));
+                    if last {
+                        return Err(virtio_media::Error::DeviceStatus(0));
+                    }
+                }
             }
         }
-        tried = ask;
-    }
-    if capture_count == 0 {
+        if requested_p010 && capture_fourcc != virtio_media::V4L2_PIX_FMT_P010 {
+            // One line that says what a Main10 session really got.  It is not an
+            // error (the fallback is a supported outcome), but it is the number that
+            // explains an 8-bit-looking picture on a 10-bit asset.
+            let mut line = virtio_media::LineBuf::new();
+            let _ = write!(
+                line,
+                "S_FMT CAPTURE: HEVC Main10 session on an 8-bit capture queue ({}): the host did not take P010, so the decoded picture is 8-bit and the UMD expands it into its P010 surface (b<<8) -- true 10-bit needs a host (virtio-media) that offers V4L2_PIX_FMT_P010",
+                capture_fourcc_name(capture_fourcc)
+            );
+            vlog(log, format_args!("{}", line.as_str()));
+        }
+        let mut capture_sizeimage = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_SIZEIMAGE);
+        let mut capture_stride = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_BYTESPERLINE);
+        cfg.width = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_WIDTH);
+        cfg.height = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_HEIGHT);
+        let negotiated_bps = capture_bytes_per_sample(capture_fourcc);
+        let negotiated_row_bytes = cfg.width.saturating_mul(negotiated_bps);
+        if capture_sizeimage == 0 {
+            capture_sizeimage = negotiated_row_bytes * cfg.height * 3 / 2;
+        }
+        if capture_stride == 0 {
+            capture_stride = negotiated_row_bytes;
+        }
+        cfg.capture_fourcc = capture_fourcc;
+        cfg.capture_bit_depth = negotiated_bps * 8;
+        cfg.capture_sizeimage = capture_sizeimage;
+        cfg.capture_stride = capture_stride;
+        cfg.output_sizeimage = output_sizeimage;
         vlog(
             log,
             format_args!(
-                "REQBUFS CAPTURE: no ask fitted (last {}); each refusal freed its queue, rolling this configure back -> ENOMEM",
-                tried
+                "S_FMT CAPTURE negotiated: {} ({}-bit, {} bytes/sample) {}x{} stride={} sizeimage={} (row {} B)",
+                capture_fourcc_name(capture_fourcc),
+                cfg.capture_bit_depth,
+                negotiated_bps,
+                cfg.width,
+                cfg.height,
+                capture_stride,
+                capture_sizeimage,
+                negotiated_row_bytes
             ),
         );
-        return Err(virtio_media::Error::Errno(12));
-    }
-    cfg.capture_count = capture_count;
 
-    for i in 0..capture_count {
-        let mut qb = [0u8; virtio_media::V4L2_BUFFER_SIZE];
-        build_buffer(
-            &mut qb,
-            i,
-            virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-            virtio_media::V4L2_MEMORY_MMAP,
-            0,
-            0,
-            1,
+        // ---- capture queue (MMAP, from the media_host pool) ------------------
+        //
+        // 1.0.0.20 / E173: ask for what the pool can actually hold.
+        //
+        // The `media_host` pool is one budget shared by every session (64 MiB on the
+        // current VMM) and a frame is allocated at the height the UMD asked for:
+        // H.264/VP9 come out 1920x1088 (3,133,440 B) but AV1/HEVC are 1920x1152
+        // (3,317,760 B).  Twenty of the latter plus the two OUTPUT buffers is
+        // 69,672,960 B -- 2.4 MiB over the pool -- so `REQBUFS(20)` answered ENOMEM,
+        // and so did every retry (16/12/8/6/4/2): the request that failed had already
+        // left the host's queue holding the buffers it could allocate, and nothing
+        // gave them back.  That is what poisoned the device for the rest of the boot
+        // (E172: AV1 -> 616 x err=1450, then H.264 720p -> 574 x err=1450).
+        //
+        // So: ask = min(20, pool/sizeimage - 2), never below 2.  The two reserved
+        // frames cover the OUTPUT queue (2 x ~sizeimage/2); at 1920x1152 this is
+        // 64 MiB / 3,317,760 = 20 -> 18, i.e. 59.7 MiB + 3.2 MiB of OUTPUT.
+        // Every refusal below is followed by `REQBUFS(0)` on the same queue, so the
+        // attempts cannot accumulate; a failure that survives all of them calls
+        // `rollback_configure` from the `configure_and_send` wrapper.
+        let frame_capacity = if capture_sizeimage == 0 {
+            CAPTURE_BUFS
+        } else {
+            core::cmp::min(CAPTURE_BUFS, (pool_budget as u64 / capture_sizeimage as u64) as u32)
+        };
+        let budget_ask = core::cmp::max(MIN_CAPTURE_BUFS, frame_capacity.saturating_sub(OUTPUT_BUFS));
+        vlog(
+            log,
+            format_args!(
+                "REQBUFS CAPTURE budget: pool={} B ({} MiB), this session's share={} B, sizeimage={} B -> {} frame(s) fit, {} reserved for OUTPUT -> ask={}",
+                pool_size,
+                pool_size >> 20,
+                pool_budget,
+                capture_sizeimage,
+                frame_capacity,
+                OUTPUT_BUFS,
+                budget_ask
+            ),
         );
-        do_ioctl(
-            mmio, q0, req_base, resp, session_id, virtio_media::V4L2_IOCTL_QUERYBUF, &qb, &mut out, log,
-        )?;
-        let plane = virtio_media::V4L2_BUFFER_SIZE;
-        let length = virtio_media::read_u32(&out, plane + virtio_media::V4L2_PLANE_LENGTH);
-        let offset = virtio_media::read_u32(&out, plane + virtio_media::V4L2_PLANE_OFFSET);
-        let (addr, mlen) = do_mmap(mmio, q0, req_base, resp, session_id, offset, log)?;
-        if addr > pool_size as u64 || mlen > pool_size as u64 || addr + mlen > pool_size as u64 {
+        let mut tried: u32 = 0;
+        for ask in [budget_ask, 16, 12, 8, 6, 4, 2] {
+            if ask == 0 || ask > budget_ask {
+                continue;
+            }
+            virtio_media::write_u32(&mut rb, 0, ask);
+            virtio_media::write_u32(&mut rb, 4, virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+            virtio_media::write_u32(&mut rb, 8, virtio_media::V4L2_MEMORY_MMAP);
+            match do_ioctl(
+                mmio, q0, req_base, resp, session_id, virtio_media::V4L2_IOCTL_REQBUFS, &rb, &mut out, log,
+            ) {
+                Ok(_) => {
+                    let granted = virtio_media::read_u32(&out, 0);
+                    vlog(
+                        log,
+                        format_args!(
+                            "REQBUFS CAPTURE: asked {} granted {} (sizeimage={} stride={} pool={} B, budget ask {})",
+                            ask, granted, capture_sizeimage, capture_stride, pool_size, budget_ask
+                        ),
+                    );
+                    if granted > 0 && granted as usize <= MAX_CAPTURE_BUFS {
+                        capture_count = granted;
+                        break;
+                    }
+                    // A zero grant is the same poisoned-queue case as an errno: free
+                    // whatever the host allocated anyway before trying smaller.
+                    free_queue(
+                        mmio,
+                        q0,
+                        req_base,
+                        resp,
+                        session_id,
+                        virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                        "CAPTURE",
+                        log,
+                    );
+                }
+                Err(e) => {
+                    vlog(
+                        log,
+                        format_args!("REQBUFS CAPTURE: asked {} refused: {}", ask, e.text()),
+                    );
+                    // E173: the refused request may have left the host queue holding
+                    // the buffers it managed to allocate before the pool ran out.
+                    // Give them back before the next (smaller) attempt.
+                    free_queue(
+                        mmio,
+                        q0,
+                        req_base,
+                        resp,
+                        session_id,
+                        virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                        "CAPTURE",
+                        log,
+                    );
+                }
+            }
+            tried = ask;
+        }
+        if capture_count == 0 {
             vlog(
                 log,
                 format_args!(
-                    "capture[{}]: mmap offset 0x{:X} len 0x{:X} outside pool 0x{:X}",
-                    i, addr, mlen, pool_size
+                    "REQBUFS CAPTURE: no ask fitted (last {}); each refusal freed its queue, rolling this configure back -> ENOMEM",
+                    tried
                 ),
             );
-            return Err(virtio_media::Error::PoolTooSmall(addr + mlen, pool_size as u64));
+            return Err(virtio_media::Error::Errno(12));
         }
-        cfg.cap_va[i as usize] = pool_va.add(addr as usize);
-        cfg.cap_len[i as usize] = length;
-        cfg.cap_off[i as usize] = offset;
-        cfg.cap_addr[i as usize] = addr;
-        cfg.cap_mapped |= 1u32 << i;
-        if i == 0 || i + 1 == capture_count {
-            vlog(
-                log,
-                format_args!(
-                    "capture[{}]: size={} mem_offset=0x{:X} mmap_addr=0x{:X} len=0x{:X} va=0x{:X}",
-                    i, length, offset, addr, mlen, cfg.cap_va[i as usize] as usize
-                ),
+        cfg.capture_count = capture_count;
+
+        for i in 0..capture_count {
+            let mut qb = [0u8; virtio_media::V4L2_BUFFER_SIZE];
+            build_buffer(
+                &mut qb,
+                i,
+                virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+                virtio_media::V4L2_MEMORY_MMAP,
+                0,
+                0,
+                1,
             );
+            do_ioctl(
+                mmio, q0, req_base, resp, session_id, virtio_media::V4L2_IOCTL_QUERYBUF, &qb, &mut out, log,
+            )?;
+            let plane = virtio_media::V4L2_BUFFER_SIZE;
+            let length = virtio_media::read_u32(&out, plane + virtio_media::V4L2_PLANE_LENGTH);
+            let offset = virtio_media::read_u32(&out, plane + virtio_media::V4L2_PLANE_OFFSET);
+            let (addr, mlen) = do_mmap(mmio, q0, req_base, resp, session_id, offset, log)?;
+            if addr > pool_size as u64 || mlen > pool_size as u64 || addr + mlen > pool_size as u64 {
+                vlog(
+                    log,
+                    format_args!(
+                        "capture[{}]: mmap offset 0x{:X} len 0x{:X} outside pool 0x{:X}",
+                        i, addr, mlen, pool_size
+                    ),
+                );
+                return Err(virtio_media::Error::PoolTooSmall(addr + mlen, pool_size as u64));
+            }
+            cfg.cap_va[i as usize] = pool_va.add(addr as usize);
+            cfg.cap_len[i as usize] = length;
+            cfg.cap_off[i as usize] = offset;
+            cfg.cap_addr[i as usize] = addr;
+            cfg.cap_mapped |= 1u32 << i;
+            if i == 0 || i + 1 == capture_count {
+                vlog(
+                    log,
+                    format_args!(
+                        "capture[{}]: size={} mem_offset=0x{:X} mmap_addr=0x{:X} len=0x{:X} va=0x{:X}",
+                        i, length, offset, addr, mlen, cfg.cap_va[i as usize] as usize
+                    ),
+                );
+            }
         }
+
+        // ---- output queue ----------------------------------------------------
     }
 
-    // ---- output queue ----------------------------------------------------
     let mut output_count = 0u32;
     for ask in [OUTPUT_BUFS, 1] {
         virtio_media::write_u32(&mut rb, 0, ask);
@@ -2776,17 +2893,19 @@ unsafe fn configure_and_send_inner(
     // PAGE_NOCACHE: zeroing the remaining 1.5 MiB (1080p) cost more than the
     // whole host hand-over.  E148.
     let bitstream_len = bitstream.len();
-    ptr::copy_nonoverlapping(bitstream.as_ptr(), cfg.out_va[0], bitstream_len);
-    // 1.0.0.23 CACHED-POOL: the pool is cached now, so the bytes we just wrote
-    // may still be dirty in this CPU's cache.  Clean them back to memory before
-    // the host is told to read them (the S_FMT/STREAMON hand-over below).
-    if POOL_CACHED.load(Ordering::SeqCst) {
-        cache_clean_invalidate_range(cfg.out_va[0], bitstream_len);
+    if !prepare_only {
+        ptr::copy_nonoverlapping(bitstream.as_ptr(), cfg.out_va[0], bitstream_len);
+        // 1.0.0.23 CACHED-POOL: the pool is cached now, so the bytes we just wrote
+        // may still be dirty in this CPU's cache.  Clean them back to memory before
+        // the host is told to read them (the S_FMT/STREAMON hand-over below).
+        if POOL_CACHED.load(Ordering::SeqCst) {
+            cache_clean_invalidate_range(cfg.out_va[0], bitstream_len);
+        }
+        vlog(
+            log,
+            format_args!("bitstream: {} bytes into output[0] (buffer {} bytes)", bitstream_len, cfg.out_len[0]),
+        );
     }
-    vlog(
-        log,
-        format_args!("bitstream: {} bytes into output[0] (buffer {} bytes)", bitstream_len, cfg.out_len[0]),
-    );
 
     // ---- SUBSCRIBE_EVENT(SOURCE_CHANGE) ----------------------------------
     let mut sub = [0u8; 32];
@@ -2828,20 +2947,22 @@ unsafe fn configure_and_send_inner(
             log,
         )?;
     }
-    qbuf(
-        mmio,
-        q0,
-        req_base,
-        resp,
-        session_id,
-        virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-        0,
-        cfg.out_off[0],
-        cfg.out_len[0],
-        bitstream_len as u32,
-        cfg.send_tag,
-        log,
-    )?;
+    if !prepare_only {
+        qbuf(
+            mmio,
+            q0,
+            req_base,
+            resp,
+            session_id,
+            virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+            0,
+            cfg.out_off[0],
+            cfg.out_len[0],
+            bitstream_len as u32,
+            cfg.send_tag,
+            log,
+        )?;
+    }
     vlog(
         log,
         format_args!("QBUF: {} capture buffers + output[0] ({} bytes)", capture_count, bitstream_len),
@@ -2851,16 +2972,18 @@ unsafe fn configure_and_send_inner(
     // Session configure/FLUSH/reopen preserves q1 and its in-flight descriptors.
 
     // ---- STREAMON capture, then output (starts the codec) ----------------
-    streamon(
-        mmio,
-        q0,
-        req_base,
-        resp,
-        session_id,
-        virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-        "CAPTURE",
-        log,
-    )?;
+    if !owned {
+        streamon(
+            mmio,
+            q0,
+            req_base,
+            resp,
+            session_id,
+            virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+            "CAPTURE",
+            log,
+        )?;
+    }
     streamon(
         mmio,
         q0,
@@ -2878,8 +3001,15 @@ unsafe fn configure_and_send_inner(
     // free; every CAPTURE buffer was queued just before STREAMON.
     cfg.configured = true;
     cfg.cap_queued = mask_bits(capture_count);
-    cfg.out_free = mask_bits(output_count) & !1u32;
-    cfg.aus_queued = 1;
+    if prepare_only {
+        // Nothing is queued on OUTPUT: the first SEND takes the ordinary
+        // "one more access unit" path and finds every buffer free.
+        cfg.out_free = mask_bits(output_count);
+        cfg.aus_queued = 0;
+    } else {
+        cfg.out_free = mask_bits(output_count) & !1u32;
+        cfg.aus_queued = 1;
+    }
     vlog(
         log,
         format_args!(
@@ -3468,7 +3598,14 @@ unsafe fn apply_note(
                     if stride != 0 {
                         cfg.capture_stride = stride;
                     }
+                    // OWNED-CAPTURE: no picture buffer exists yet, so the format
+                    // the host announced is simply the session's.
+                    if cfg.owned && !cfg.owned_ready && fourcc != 0 {
+                        cfg.capture_fourcc = fourcc;
+                        cfg.capture_bit_depth = capture_bytes_per_sample(fourcc) * 8;
+                    }
                 }
+                cfg.src_change = true;
             }
             if !own {
                 *routed = routed.saturating_add(1);

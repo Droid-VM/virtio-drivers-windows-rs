@@ -140,6 +140,47 @@ pub const VM_IOCTL_ENC_GET_PACKET: u32 = 0x00222034;
 pub const VM_IOCTL_ENC_DRAIN: u32 = 0x00222038;
 pub const VM_IOCTL_ENC_FLUSH: u32 = 0x0022203C;
 pub const VM_IOCTL_ENC_SET_BITRATE: u32 = 0x00222040;
+/// PREPARE (2026-11-27): set a decoder session up before its first access unit.
+/// Input is a `VM_SEND_IN_EX` header with `Size` 0 (coded width and height, the
+/// session token); no output.  It does everything the first SEND used to do
+/// except queue an access unit: formats, both buffer sets, event subscriptions
+/// and both STREAMONs, the second of which makes the host create its codec.
+/// That work took 86-122 ms inside the first SEND, i.e. inside the client's
+/// first decode call, and a browser dropped the frames that fell due meanwhile.
+/// A session that is already configured answers success and does nothing; an
+/// older driver answers `STATUS_INVALID_DEVICE_REQUEST` and the first SEND
+/// configures as before.
+pub const VM_IOCTL_PREPARE: u32 = 0x00222044;
+
+/// OWNED-CAPTURE (2026-11-27): the client's own memory as the decoder's picture
+/// buffers, so the host writes each picture where the client wants it (for the
+/// Direct3D driver: the memory of a staging texture, which the GPU then copies
+/// from) and nothing copies it out of the `media_host` pool.
+///
+/// The order is the V4L2 stateful decoder's own:
+///   1. `VM_IOCTL_PREPARE` with `VM_SEND_FLAG_OWNED_CAPTURE`: only the bitstream
+///      queue is set up and started.
+///   2. `VM_IOCTL_SEND_BITSTREAM*` as usual.
+///   3. `VM_IOCTL_WAIT_FORMAT`: waits for the host's `SOURCE_CHANGE` and answers
+///      the picture layout it wants (`VM_FORMAT_OUT`).
+///   4. `VM_IOCTL_ATTACH_CAPTURE`: `Count` buffers of `Length` bytes each, by
+///      their addresses in the calling process.  The driver locks their pages
+///      and queues them (`V4L2_MEMORY_USERPTR`, one scatter list each).
+///   5. `VM_IOCTL_MAP_FRAME` answers the buffer a picture landed in
+///      (`VM_FRAME_MAP.UserVa` is the address given in step 4, `Flags` has
+///      `VM_FRAME_MAP_FLAG_OWNED`); `VM_IOCTL_RELEASE_FRAME` gives it back to
+///      the decoder.
+/// The pages stay locked until the host session ends (CLOSE, FLUSH, or the
+/// handle going away): the client must keep the memory until then.
+pub const VM_IOCTL_WAIT_FORMAT: u32 = 0x00222048;
+pub const VM_IOCTL_ATTACH_CAPTURE: u32 = 0x0022204C;
+/// `VM_SEND_IN_EX.Flags` of a PREPARE: the client will attach its own picture
+/// buffers (bit 0 is the drain request of a SEND).
+pub const VM_SEND_FLAG_OWNED_CAPTURE: u32 = 0x0000_0002;
+/// `VM_FRAME_MAP.Flags`: `UserVa` is the client's own buffer, nothing was mapped.
+pub const VM_FRAME_MAP_FLAG_OWNED: u32 = 0x0000_0002;
+/// Most buffers one ATTACH may bring (the device's own limit per queue).
+pub const VM_ATTACH_MAX_BUFFERS: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -380,6 +421,56 @@ pub struct VM_FLUSH_OUT {
     /// for every IOCTL from now on; the old one is dead.  Old field name:
     /// Reserved0 (always 0), so the struct keeps its 16 bytes.
     pub SessionToken: u32,
+}
+
+/// OWNED-CAPTURE: output of `VM_IOCTL_WAIT_FORMAT` (its input is a
+/// `VM_MAP_FRAME_IN`: timeout and session token).  One plane holds the picture:
+/// `Height` rows of `Stride` bytes of luma, then the interleaved chroma rows.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VM_FORMAT_OUT {
+    /// coded width of the picture buffer
+    pub Width: u32,
+    /// coded height: rows of luma before the chroma starts
+    pub Height: u32,
+    /// bytes per row
+    pub Stride: u32,
+    /// bytes the decoder needs in each buffer
+    pub SizeImage: u32,
+    /// 'NV12' or 'P010'
+    pub FourCC: u32,
+    /// fewest buffers the decoder runs with
+    pub MinBuffers: u32,
+    /// 1 = pictures come out in decode order, one per access unit
+    pub DecodeOrder: u32,
+    pub Reserved0: u32,
+}
+
+/// OWNED-CAPTURE: input of `VM_IOCTL_ATTACH_CAPTURE`, followed by `Count`
+/// 64-bit addresses (page-aligned, in the calling process, `Length` bytes each).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VM_ATTACH_IN {
+    pub SessionToken: u32,
+    pub Count: u32,
+    /// bytes of each buffer; at least `VM_FORMAT_OUT.SizeImage` rounded up to a page
+    pub Length: u32,
+    pub Reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VM_ATTACH_OUT {
+    /// buffers queued on the decoder
+    pub Count: u32,
+    /// scatter-list entries of all buffers together (one per contiguous run)
+    pub Runs: u32,
+    /// most entries one buffer needed
+    pub MaxRuns: u32,
+    /// where the call's time went, for the client's log: tenths of a millisecond
+    /// locking the buffers' pages (low 16 bits) and in the host's commands (high
+    /// 16 bits: REQBUFS, the first QBUFs, STREAMON)
+    pub Timing: u32,
 }
 
 /// P-BATCH ZEROCOPY: input of `VM_IOCTL_MAP_FRAME`.  Same shape as
@@ -638,6 +729,12 @@ const _: () = {
     assert!(VM_IOCTL_ENC_DRAIN == 0x00222038);
     assert!(VM_IOCTL_ENC_FLUSH == 0x0022203C);
     assert!(VM_IOCTL_ENC_SET_BITRATE == 0x00222040);
+    assert!(VM_IOCTL_PREPARE == 0x00222044);
+    assert!(VM_IOCTL_WAIT_FORMAT == 0x00222048);
+    assert!(VM_IOCTL_ATTACH_CAPTURE == 0x0022204C);
+    assert!(core::mem::size_of::<VM_FORMAT_OUT>() == 32);
+    assert!(core::mem::size_of::<VM_ATTACH_IN>() == 16);
+    assert!(core::mem::size_of::<VM_ATTACH_OUT>() == 16);
     // CONCURRENT-MAPPING: the version a client checks, and the "release all"
     // index, are part of the contract even though no layout changed.
     // CACHED-POOL (1.0.0.23) bumps the version again -- same layouts, but the

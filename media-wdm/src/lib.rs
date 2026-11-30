@@ -1175,7 +1175,7 @@ impl virtio_media::Mmio for Kmmio {
 }
 
 const QMEM_PER_QUEUE: usize = 8192;
-const DMA_LEN: usize = 32768;
+const DMA_LEN: usize = 98304;
 const REQ_OFF: usize = 16384;
 const REQ_CAP: usize = 512;
 const RESP_OFF: usize = 17408;
@@ -1185,6 +1185,19 @@ const RESP_CAP: usize = 1024;
 const ASYNC_BASE: usize = 18432;
 /// Bytes per async slot: one REQ_CAP request followed by one RESP_CAP response.
 const ASYNC_STRIDE: usize = REQ_CAP + RESP_CAP;
+/// OWNED-CAPTURE: the tail of the DMA block, for the one request that does not
+/// fit REQ_CAP -- a QBUF of a client-owned picture buffer carries its scatter
+/// list, 16 bytes per run of pages.
+///
+/// 64 KiB, behind the 32 KiB the rest uses: 4085 runs.  A GPU buffer in a guest
+/// that has run for a while is not made of a few long runs: measured in Chrome's
+/// GPU process ten minutes after boot, a 3.1 MiB texture was more than 500 runs
+/// (the first build had 8 KiB here and fell back to the copy path), and at worst
+/// every 4 KiB page is its own run -- 765 for a 1080p picture, 3060 for 2160p.
+const BIG_REQ_CAP: usize = 65536;
+const BIG_REQ_OFF: usize = 32768;
+const _: () = assert!(ASYNC_BASE + virtio_media::ASYNC_SLOTS * ASYNC_STRIDE <= BIG_REQ_OFF);
+const _: () = assert!(BIG_REQ_OFF + BIG_REQ_CAP <= DMA_LEN);
 
 struct Dma {
     va: *mut u8,
@@ -1835,6 +1848,12 @@ fn session_hint_offsets(code: u32) -> (Option<usize>, Option<usize>) {
         vmedia_abi::VM_IOCTL_GET_FRAME | vmedia_abi::VM_IOCTL_MAP_FRAME | vmedia_abi::VM_IOCTL_GET_FRAME_TAG | vmedia_abi::VM_IOCTL_MAP_FRAME_TAG => (Some(8), None),
         // VM_SEND_IN_EX { Width, Height, Size, Flags, SessionToken, Reserved0 }
         vmedia_abi::VM_IOCTL_SEND_BITSTREAM_EX | vmedia_abi::VM_IOCTL_SEND_BITSTREAM_TAG => (Some(16), None),
+        // PREPARE: the same header, Size 0
+        vmedia_abi::VM_IOCTL_PREPARE => (Some(16), None),
+        // WAIT_FORMAT: a VM_MAP_FRAME_IN { TimeoutMs, Flags, SessionToken, Reserved0 }
+        vmedia_abi::VM_IOCTL_WAIT_FORMAT => (Some(8), None),
+        // VM_ATTACH_IN { SessionToken, Count, Length, Reserved0 }
+        vmedia_abi::VM_IOCTL_ATTACH_CAPTURE => (Some(0), None),
         vmedia_abi::VM_IOCTL_ENC_CONFIG | vmedia_abi::VM_IOCTL_ENC_QUEUE_INPUT |
         vmedia_abi::VM_IOCTL_ENC_GET_PACKET | vmedia_abi::VM_IOCTL_ENC_DRAIN |
         vmedia_abi::VM_IOCTL_ENC_FLUSH => (Some(8), None),
@@ -2026,6 +2045,9 @@ unsafe fn handle_ioctl(
         vmedia_abi::VM_IOCTL_GET_FRAME | vmedia_abi::VM_IOCTL_GET_FRAME_TAG => {
             ioctl_get_frame(request, in_len, out_len, live, owner, token, hint, code == vmedia_abi::VM_IOCTL_GET_FRAME_TAG)
         }
+        vmedia_abi::VM_IOCTL_PREPARE => ioctl_prepare(request, live, owner, token, hint),
+        vmedia_abi::VM_IOCTL_WAIT_FORMAT => ioctl_wait_format(request, out_len, live, owner, token, hint),
+        vmedia_abi::VM_IOCTL_ATTACH_CAPTURE => ioctl_attach_capture(request, out_len, live, owner, token, hint),
         vmedia_abi::VM_IOCTL_CLOSE => ioctl_close(live, owner, token, hint),
         vmedia_abi::VM_IOCTL_FLUSH => {
             ioctl_flush(request, in_len, out_len, live, owner, token, hint)
@@ -2682,6 +2704,7 @@ unsafe fn ioctl_send(
             height,
             data,
             drain,
+            false,
             &mut s.cfg,
             &mut IoLog,
         ) {
@@ -2704,7 +2727,9 @@ unsafe fn ioctl_send(
             }
         }
     } else {
-        if width != s.cfg.width || height != s.cfg.height {
+        // (OWNED-CAPTURE: there the configured size is the decoder's buffer, rows
+        // and lines padded to its own alignment, and differs by design.)
+        if !s.cfg.owned && (width != s.cfg.width || height != s.cfg.height) {
             let mut line = virtio_media::LineBuf::new();
             let _ = write!(
                 line,
@@ -2732,6 +2757,12 @@ unsafe fn ioctl_send(
             }
             return (map_error(e), 0);
         }
+        if s.cfg.owned_ready && s.cfg.owned_next < s.cfg.capture_count {
+            // OWNED-CAPTURE: the access unit is with the host, which decodes it
+            // while two more of the client's buffers are queued (ATTACH left all
+            // but the first few for here).
+            p1d::owned::top_up(&mut io.mmio, &mut io.q0, &resp, s.host_id, &mut s.cfg, 2, &mut IoLog);
+        }
         out = vmedia_abi::VM_SEND_OUT {
             Width: s.cfg.width,
             Height: s.cfg.height,
@@ -2756,6 +2787,228 @@ unsafe fn ioctl_send(
         io_log_line(line.as_str());
     }
     (ST_SUCCESS, size_of::<vmedia_abi::VM_SEND_OUT>())
+}
+
+/// VM_IOCTL_PREPARE: configure a decoder session before its first access unit
+/// (see `vmedia_abi::VM_IOCTL_PREPARE`).  Same ownership rule and the same
+/// configure call as the first SEND, with an empty access unit, which
+/// `p1d::configure_and_send` reads as "set up, queue nothing".  No counters move:
+/// no access unit was sent, so GET_FRAME/MAP_FRAME still refuse until one is.
+unsafe fn ioctl_prepare(
+    request: wdf::WDFREQUEST,
+    live: &mut LiveState,
+    owner: p1d::Owner,
+    token: u32,
+    hint: u32,
+) -> (u32, usize) {
+    let slot = match unsafe { claim_session(live, owner, "PREPARE", token, hint) } {
+        Claim::Slot(i) => i,
+        Claim::Refuse(st) => return (st, 0),
+    };
+    if !live.is_decoder {
+        return (ST_NOT_SUPPORTED, 0);
+    }
+    let header_len = size_of::<vmedia_abi::VM_SEND_IN_EX>();
+    let (inp, got) = match request_input(request, header_len) {
+        Ok(v) => v,
+        Err(st) => return (st, 0),
+    };
+    if got < header_len {
+        return (ST_BUFFER_TOO_SMALL, 0);
+    }
+    let header = core::slice::from_raw_parts(inp, got);
+    let width = virtio_media::read_u32(header, 0);
+    let height = virtio_media::read_u32(header, 4);
+    let flags = virtio_media::read_u32(header, 12);
+    if virtio_media::read_u32(header, 8) != 0 || flags & !vmedia_abi::VM_SEND_FLAG_OWNED_CAPTURE != 0 {
+        return (ST_INVALID_PARAMETER, 0);
+    }
+    // OWNED-CAPTURE: the client will bring its own picture buffers.
+    let owned = flags & vmedia_abi::VM_SEND_FLAG_OWNED_CAPTURE != 0;
+    let pool_share = live.open_sessions().max(1) as usize;
+    let (io, s, _peer) = live.split2(slot);
+    if s.cfg.stop_failed {
+        return (ST_INVALID_DEVICE_STATE, 0);
+    }
+    if s.cfg.configured {
+        // Already set up (a second PREPARE, or one that lost the race with the
+        // first SEND): nothing to do -- unless it asked for the other kind of
+        // session, which the caller has to know.
+        return (if s.cfg.owned == owned { ST_SUCCESS } else { ST_INVALID_DEVICE_STATE }, 0);
+    }
+    let req = io.req_base();
+    let resp = io.resp_base();
+    let owed = p1d::pending_mappings(&s.cfg);
+    if owed != 0 {
+        let _ = p1d::release_all_mappings(&mut io.mmio, &mut io.q0, &req, &resp, &mut s.cfg, &mut IoLog);
+    }
+    p1d::owned::release(&mut s.owned, &mut s.cfg);
+    s.cfg = SessionConfig::empty();
+    match p1d::configure_and_send(
+        &mut io.mmio,
+        &mut io.q0,
+        &req,
+        &resp,
+        io.pool_va,
+        io.pool_len,
+        io.pool_len / pool_share,
+        s.host_id,
+        s.codec,
+        width,
+        height,
+        &[],
+        false,
+        owned,
+        &mut s.cfg,
+        &mut IoLog,
+    ) {
+        Ok(_) => {
+            let mut line = virtio_media::LineBuf::new();
+            let _ = write!(
+                line,
+                "PREPARE ok: session configured for {}x{} before the first access unit (free output mask 0x{:X}{})",
+                width, height, s.cfg.out_free,
+                if owned { ", bitstream queue only: the client attaches its own picture buffers" } else { "" }
+            );
+            io_log_line(line.as_str());
+            (ST_SUCCESS, 0)
+        }
+        Err(e) => {
+            // configure_and_send rolled its own work back; the first SEND will
+            // configure again and report the real error if it persists.
+            let mut line = virtio_media::LineBuf::new();
+            let _ = write!(
+                line,
+                "PREPARE: configure failed ({} mapping(s) still owed) -- the first SEND will try again",
+                p1d::pending_mappings(&s.cfg)
+            );
+            io_log_line(line.as_str());
+            (map_error(e), 0)
+        }
+    }
+}
+
+/// OWNED-CAPTURE: wait for the host to announce the picture layout.
+unsafe fn ioctl_wait_format(
+    request: wdf::WDFREQUEST,
+    out_len: usize,
+    live: &mut LiveState,
+    owner: p1d::Owner,
+    token: u32,
+    hint: u32,
+) -> (u32, usize) {
+    let slot = match unsafe { claim_session(live, owner, "WAIT_FORMAT", token, hint) } {
+        Claim::Slot(i) => i,
+        Claim::Refuse(st) => return (st, 0),
+    };
+    let (io, s, peer) = live.split2(slot);
+    let mut fan = p1d::Fanout::new(s.host_id, slot, peer);
+    let latched = p1d::take_event_err(s);
+    if latched != 0 {
+        return (map_error(virtio_media::Error::Errno(latched)), 0);
+    }
+    if !s.cfg.owned || !s.cfg.configured {
+        return (ST_INVALID_DEVICE_STATE, 0);
+    }
+    let (inp, got) = match request_input(request, 0) {
+        Ok(v) => v,
+        Err(st) => return (st, 0),
+    };
+    let timeout_ms = if got >= 4 && !inp.is_null() {
+        virtio_media::read_u32(core::slice::from_raw_parts(inp, got), 0)
+    } else {
+        2_000
+    };
+    let need = size_of::<vmedia_abi::VM_FORMAT_OUT>();
+    let (outp, olen) = match request_output(request, need) {
+        Ok(v) => v,
+        Err(st) => return (st, 0),
+    };
+    if olen < need || out_len < olen {
+        return (ST_BUFFER_TOO_SMALL, 0);
+    }
+    let req = io.req_base();
+    let resp = io.resp_base();
+    match p1d::owned::wait_format(
+        &mut io.mmio, &mut io.q0, &req, &resp, &mut fan, &mut s.cfg, &mut s.frames, timeout_ms, &mut IoLog,
+    ) {
+        Ok(out) => {
+            ptr::write_unaligned(outp as *mut vmedia_abi::VM_FORMAT_OUT, out);
+            (ST_SUCCESS, need)
+        }
+        Err(e) => {
+            let mut line = virtio_media::LineBuf::new();
+            let _ = write!(line, "WAIT_FORMAT failed: {}", e.text());
+            io_log_line(line.as_str());
+            (map_error(e), 0)
+        }
+    }
+}
+
+/// OWNED-CAPTURE: take the client's buffers as the decoder's picture buffers.
+/// Runs in the requestor's address space (`RequestorAttach`), which is what the
+/// addresses in the request mean.
+unsafe fn ioctl_attach_capture(
+    request: wdf::WDFREQUEST,
+    out_len: usize,
+    live: &mut LiveState,
+    owner: p1d::Owner,
+    token: u32,
+    hint: u32,
+) -> (u32, usize) {
+    let slot = match unsafe { claim_session(live, owner, "ATTACH_CAPTURE", token, hint) } {
+        Claim::Slot(i) => i,
+        Claim::Refuse(st) => return (st, 0),
+    };
+    let header_len = size_of::<vmedia_abi::VM_ATTACH_IN>();
+    let (inp, got) = match request_input(request, header_len) {
+        Ok(v) => v,
+        Err(st) => return (st, 0),
+    };
+    if got < header_len {
+        return (ST_BUFFER_TOO_SMALL, 0);
+    }
+    let bytes = core::slice::from_raw_parts(inp, got);
+    let count = virtio_media::read_u32(bytes, 4) as usize;
+    let length = virtio_media::read_u32(bytes, 8);
+    if count == 0
+        || count > vmedia_abi::VM_ATTACH_MAX_BUFFERS as usize
+        || count > p1d::MAX_CAPTURE_BUFS
+        || got < header_len + 8 * count
+    {
+        return (ST_INVALID_PARAMETER, 0);
+    }
+    let mut vas = [0u64; p1d::MAX_CAPTURE_BUFS];
+    for (i, va) in vas.iter_mut().take(count).enumerate() {
+        *va = virtio_media::read_u64(bytes, header_len + 8 * i);
+    }
+    let need = size_of::<vmedia_abi::VM_ATTACH_OUT>();
+    let (outp, olen) = match request_output(request, need) {
+        Ok(v) => v,
+        Err(st) => return (st, 0),
+    };
+    if olen < need || out_len < olen {
+        return (ST_BUFFER_TOO_SMALL, 0);
+    }
+    let (io, s) = live.split(slot);
+    let req = io.req_base();
+    let resp = io.resp_base();
+    let big = io.big_req();
+    match p1d::owned::attach(
+        &mut io.mmio, &mut io.q0, &req, &resp, &big, s.host_id, &mut s.cfg, &mut s.owned,
+        &vas[..count], length, &mut IoLog,
+    ) {
+        Ok(out) => {
+            ptr::write_unaligned(outp as *mut vmedia_abi::VM_ATTACH_OUT, out);
+            (ST_SUCCESS, need)
+        }
+        Err(e) => {
+            let mut line = virtio_media::LineBuf::new();
+            let _ = write!(line, "ATTACH_CAPTURE failed: {}", e.text());
+            io_log_line(line.as_str());
+            (map_error(e), 0)
+        }
+    }
 }
 
 unsafe fn ioctl_get_frame(
@@ -2794,6 +3047,12 @@ unsafe fn ioctl_get_frame(
     if s.pending_aus == 0 {
         io_log_line("GET_FRAME: no sent access unit");
         return (ST_INVALID_DEVICE_STATE, 0);
+    }
+    if s.cfg.owned {
+        // OWNED-CAPTURE: the pictures are in the client's own buffers; there is
+        // nothing of the pool to copy from.  MAP_FRAME answers which buffer.
+        io_log_line("GET_FRAME: this session decodes into the client's own buffers (use MAP_FRAME)");
+        return (ST_NOT_SUPPORTED, 0);
     }
     let (inp, got) = match request_input(request, 0) {
         Ok(v) => v,
@@ -2931,6 +3190,58 @@ unsafe fn ioctl_map_frame(
     if s.pending_aus == 0 {
         io_log_line("MAP_FRAME: no sent access unit");
         return (ST_INVALID_DEVICE_STATE, 0);
+    }
+    if s.cfg.owned {
+        // OWNED-CAPTURE: nothing is mapped -- the picture is in one of the
+        // buffers the client attached, and the answer says which.
+        if tagged {
+            return (ST_NOT_SUPPORTED, 0);
+        }
+        let (inp, got) = match request_input(request, 0) {
+            Ok(v) => v,
+            Err(st) => return (st, 0),
+        };
+        let timeout_ms = if got >= 4 && !inp.is_null() {
+            virtio_media::read_u32(core::slice::from_raw_parts(inp, got), 0)
+        } else {
+            15_000
+        };
+        let map_len = size_of::<vmedia_abi::VM_FRAME_MAP>();
+        let (outp, olen) = match request_output(request, map_len) {
+            Ok(v) => v,
+            Err(st) => return (st, 0),
+        };
+        if olen < map_len || out_len < olen {
+            return (ST_BUFFER_TOO_SMALL, 0);
+        }
+        let req = io.req_base();
+        let resp = io.resp_base();
+        return match p1d::owned::take(
+            &mut io.mmio, &mut io.q0, &req, &resp, &mut fan, &mut s.cfg, &mut s.frames, timeout_ms, &mut IoLog,
+        ) {
+            Ok(map) => {
+                s.pending_aus = s.pending_aus.saturating_sub(1);
+                s.frames_got = s.frames_got.saturating_add(1);
+                ptr::write_unaligned(outp as *mut vmedia_abi::VM_FRAME_MAP, map);
+                if s.frames_got <= 3 || s.frames_got % 300 == 0 {
+                    let mut line = virtio_media::LineBuf::new();
+                    let _ = write!(
+                        line,
+                        "MAP_FRAME ok (owned): frame {} in the client's buffer {} at 0x{:X} ({}x{} stride {}, {} bytes used), out mask 0x{:X}, queued mask 0x{:X}",
+                        s.frames_got, map.Index, map.UserVa, map.Width, map.Height, map.Stride,
+                        map.BytesUsed, s.cfg.owned_out, s.cfg.cap_queued
+                    );
+                    io_log_line(line.as_str());
+                }
+                (ST_SUCCESS, map_len)
+            }
+            Err(e) => {
+                let mut line = virtio_media::LineBuf::new();
+                let _ = write!(line, "MAP_FRAME (owned) failed: {}", e.text());
+                io_log_line(line.as_str());
+                (map_error(e), 0)
+            }
+        };
     }
     // The pool is the concurrency limit.  `capture_count == 0` means the session
     // is not configured yet; `poll_frame` below reports that on its own.
@@ -3139,6 +3450,24 @@ unsafe fn ioctl_release_frame(
     } else {
         vmedia_abi::VM_RELEASE_ALL_INDEX
     };
+    if s.cfg.owned {
+        // OWNED-CAPTURE: one buffer, by its index, back to the decoder.  "All of
+        // them" is refused: the client releases each buffer when its GPU copy is
+        // done, and a blanket release would hand the decoder one still being read.
+        if index == vmedia_abi::VM_RELEASE_ALL_INDEX {
+            return (ST_INVALID_DEVICE_STATE, 0);
+        }
+        if index >= 32 || s.cfg.owned_out & (1u32 << index) == 0 {
+            let mut line = virtio_media::LineBuf::new();
+            let _ = write!(line, "RELEASE_FRAME (owned): buffer {} is not with the client (out mask 0x{:X})", index, s.cfg.owned_out);
+            io_log_line(line.as_str());
+            return (ST_INVALID_PARAMETER, 0);
+        }
+        let req = io.req_base();
+        let resp = io.resp_base();
+        p1d::requeue_capture(&mut io.mmio, &mut io.q0, &req, &resp, s.host_id, &mut s.cfg, index as usize, &mut IoLog);
+        return (if s.cfg.cap_queued & (1u32 << index) != 0 { ST_SUCCESS } else { ST_UNSUCCESSFUL }, 0);
+    }
     if s.mappings.is_empty() {
         s.mappings.note_unknown_release();
         io_log_line("RELEASE_FRAME: nothing is mapped");
@@ -3464,6 +3793,9 @@ unsafe fn ioctl_flush(
                 let s = &mut live.sessions[slot];
                 s.token = new_token;
                 s.host_id = new_id;
+                // OWNED-CAPTURE: the old host session is closed; the client's
+                // pages are unlocked and it attaches again after the next format.
+                p1d::owned::release(&mut s.owned, &mut s.cfg);
                 s.cfg = SessionConfig::empty();
                 s.pending_aus = 0;
                 s.frames = p1d::PendingFrames::empty();
