@@ -2229,6 +2229,15 @@ pub(crate) unsafe fn configure_encoder_queues(
         if config.Flags&vmedia_abi::VM_ENCODER_CONFIG_CBR!=0{1}else{0},log)?;
     encoder_set_control(mmio,q0,req_base,resp,host_id,0x009909CF,config.Bitrate,log)?;
     encoder_set_control(mmio,q0,req_base,resp,host_id,0x009909CB,config.GopFrames,log)?;
+    if let Some(qp) = crate::encoder_abi::fixed_qp(config.Flags) {
+        let min_id = match coded_fourcc {
+            virtio_media::V4L2_PIX_FMT_H264 => 0x00990900 + 353,
+            virtio_media::V4L2_PIX_FMT_HEVC => 0x00990900 + 600,
+            _ => return Err(virtio_media::Error::Errno(22)),
+        };
+        encoder_set_control(mmio, q0, req_base, resp, host_id, min_id, qp, log)?;
+        encoder_set_control(mmio, q0, req_base, resp, host_id, min_id + 1, qp, log)?;
+    }
     // v4l2_streamparm: type4 + union200; timeperframe is at offset 12.
     let mut parm=[0u8;204];let mut parm_out=[0u8;204];
     virtio_media::write_u32(&mut parm,0,virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);

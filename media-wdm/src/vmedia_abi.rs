@@ -203,6 +203,7 @@ pub const VMEDIA_LINK_ENCODER: &[u8] = b"\\DosDevices\\VMediaEncoder";
 
 pub const VM_ENCODER_ABI_VERSION: u32 = 1;
 pub const VM_ENCODER_CONFIG_CBR: u32 = 1;
+pub const VM_ENCODER_CONFIG_QP_SHIFT: u32 = 8;
 pub const VM_ENCODER_INPUT_FORCE_KEYFRAME: u32 = 1;
 pub const VM_ENCODER_EVENT_INPUT_DONE: u32 = 1;
 pub const VM_ENCODER_EVENT_OUTPUT_DONE: u32 = 2;
@@ -586,7 +587,7 @@ pub struct VM_ENCODER_CONFIG {
     pub Bitrate: u32,
     /// maximum keyframe interval
     pub GopFrames: u32,
-    /// mode flags: 0 = VBR (default), VM_ENCODER_CONFIG_CBR = CBR; other bits must be 0
+    /// 0 = VBR, CBR = bit 0, fixed QP = (QP + 1) in bits 8..13
     pub Flags: u32,
     /// V4L2 colorspace, quantization and transfer in successive low bytes.
     /// Zero preserves the backend's default colorimetry.

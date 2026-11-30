@@ -318,7 +318,7 @@ C_STRUCTS = {
         ("u32", "FrameRateDen", ["frame rate denominator"], "  "),
         ("u32", "Bitrate", ["target bitrate in bits per second"], "  "),
         ("u32", "GopFrames", ["maximum keyframe interval"], "  "),
-        ("u32", "Flags", ["mode flags: 0 = VBR (default), VM_ENCODER_CONFIG_CBR = CBR; other bits must be 0"], "  "),
+        ("u32", "Flags", ["0 = VBR, CBR = bit 0, fixed QP = (QP + 1) in bits 8..13"], "  "),
         ("u32", "Colorimetry", ["V4L2 colorspace, quantization and transfer in successive low bytes.",
                               "Zero preserves the backend's default colorimetry."], "  "),
     ],
@@ -590,7 +590,7 @@ R_STRUCTS = [
         ("u32", "FrameRateDen", ["frame rate denominator"]),
         ("u32", "Bitrate", ["target bitrate in bits per second"]),
         ("u32", "GopFrames", ["maximum keyframe interval"]),
-        ("u32", "Flags", ["mode flags: 0 = VBR (default), VM_ENCODER_CONFIG_CBR = CBR; other bits must be 0"]),
+        ("u32", "Flags", ["0 = VBR, CBR = bit 0, fixed QP = (QP + 1) in bits 8..13"]),
         ("u32", "Colorimetry", ["V4L2 colorspace, quantization and transfer in successive low bytes.",
                               "Zero preserves the backend's default colorimetry."]),
     ]),
@@ -794,6 +794,7 @@ def gen_c():
     A("")
     A("#define VM_ENCODER_ABI_VERSION %du" % VM_ENCODER_ABI_VERSION)
     A("#define VM_ENCODER_CONFIG_CBR %du" % VM_ENCODER_CONFIG_CBR)
+    A("#define VM_ENCODER_CONFIG_QP_SHIFT 8u")
     A("#define VM_ENCODER_INPUT_FORCE_KEYFRAME %du" % VM_ENCODER_INPUT_FORCE_KEYFRAME)
     A("#define VM_ENCODER_EVENT_INPUT_DONE %du" % VM_ENCODER_EVENT_INPUT_DONE)
     A("#define VM_ENCODER_EVENT_OUTPUT_DONE %du" % VM_ENCODER_EVENT_OUTPUT_DONE)
@@ -1123,6 +1124,7 @@ def gen_rust():
     A("")
     A("pub const VM_ENCODER_ABI_VERSION: u32 = %d;" % VM_ENCODER_ABI_VERSION)
     A("pub const VM_ENCODER_CONFIG_CBR: u32 = %d;" % VM_ENCODER_CONFIG_CBR)
+    A("pub const VM_ENCODER_CONFIG_QP_SHIFT: u32 = 8;")
     A("pub const VM_ENCODER_INPUT_FORCE_KEYFRAME: u32 = %d;" % VM_ENCODER_INPUT_FORCE_KEYFRAME)
     A("pub const VM_ENCODER_EVENT_INPUT_DONE: u32 = %d;" % VM_ENCODER_EVENT_INPUT_DONE)
     A("pub const VM_ENCODER_EVENT_OUTPUT_DONE: u32 = %d;" % VM_ENCODER_EVENT_OUTPUT_DONE)

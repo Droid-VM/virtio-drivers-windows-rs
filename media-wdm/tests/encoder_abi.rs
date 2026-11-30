@@ -47,9 +47,23 @@ fn config_rejects_unknown_mode_bits() {
         for mode in [0, VM_ENCODER_CONFIG_CBR] {
             let mut c = config();
             c.Flags = mode | (1u32 << bit);
+            if mode == 0 && (8..=13).contains(&bit) { continue; }
             assert_eq!(validate_config(&c), Err(EncoderRequestError::Flags));
         }
     }
+}
+#[test]
+fn fixed_qp_accepts_each_quantizer_and_rejects_reserved_values() {
+    let mut c = config();
+    for qp in 0..=51 {
+        c.Flags = (qp + 1) << vmedia_abi::VM_ENCODER_CONFIG_QP_SHIFT;
+        assert_eq!(encoder_abi::fixed_qp(c.Flags), Some(qp));
+        assert!(validate_config(&c).is_ok());
+        c.Flags |= VM_ENCODER_CONFIG_CBR;
+        assert_eq!(validate_config(&c), Err(EncoderRequestError::Flags));
+    }
+    c.Flags = 53 << vmedia_abi::VM_ENCODER_CONFIG_QP_SHIFT;
+    assert_eq!(validate_config(&c), Err(EncoderRequestError::Flags));
 }
 #[test]
 fn config_rejects_reserved_field_in_either_mode() {
