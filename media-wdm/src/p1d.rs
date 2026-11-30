@@ -2164,10 +2164,22 @@ pub(crate) unsafe fn queue_encoder_input(
             let _=state.cancel_input(frame.BufferId);return Err(e)
         }
     }
+    let mark = frame.Flags >> vmedia_abi::VM_ENCODER_INPUT_LTR_SHIFT;
+    if mark != 0 {
+        if let Err(e) = encoder_set_control(mmio,q0,req_base,resp,host_id,0x00990900 + 233,mark - 1,log) {
+            let _ = state.cancel_input(frame.BufferId);
+            return Err(e);
+        }
+    }
     let mut out=[0u8;256];
     if let Err(e)=do_ioctl(mmio,q0,req_base,resp,host_id,virtio_media::V4L2_IOCTL_QBUF,
         &req[16..base+virtio_media::V4L2_BUFFER_SIZE+virtio_media::V4L2_PLANE_SIZE],&mut out,log){
-        let _=state.cancel_input(frame.BufferId);return Err(e)
+        let _=state.cancel_input(frame.BufferId);
+        if mark != 0 {
+            reset_encoder_queues(mmio,q0,req_base,resp,host_id,state,log);
+            state.abort_configure();
+        }
+        return Err(e)
     }
     let needs_streamon=state.queue_config().map(|q|q.streamon_mask&1==0).unwrap_or(true);
     if needs_streamon{

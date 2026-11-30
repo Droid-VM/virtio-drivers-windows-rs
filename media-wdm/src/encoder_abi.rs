@@ -132,7 +132,8 @@ pub fn validate_input(c: &VM_ENCODER_CONFIG, f: &VM_ENCODER_INPUT, payload_len: 
     if f.Version != VM_ENCODER_ABI_VERSION { return Err(EncoderRequestError::Version); }
     if f.Size as usize != core::mem::size_of::<VM_ENCODER_INPUT>() { return Err(EncoderRequestError::Size); }
     if f.Reserved0 != 0 || f.Reserved1 != 0 { return Err(EncoderRequestError::Reserved); }
-    if f.Flags & !VM_ENCODER_INPUT_FORCE_KEYFRAME != 0 { return Err(EncoderRequestError::Flags); }
+    let mark = f.Flags >> crate::vmedia_abi::VM_ENCODER_INPUT_LTR_SHIFT;
+    if mark > ltr_count(c.Flags) || f.Flags & !(VM_ENCODER_INPUT_FORCE_KEYFRAME | (3 << crate::vmedia_abi::VM_ENCODER_INPUT_LTR_SHIFT)) != 0 { return Err(EncoderRequestError::Flags); }
     if f.SessionToken == 0 || f.SessionToken != c.SessionToken { return Err(EncoderRequestError::SessionToken); }
     if f.YOffset != 0 || f.YStride != c.YStride || f.UVStride != c.UVStride || f.UVOffset != c.UVOffset {
         return Err(EncoderRequestError::PlaneOffset);
