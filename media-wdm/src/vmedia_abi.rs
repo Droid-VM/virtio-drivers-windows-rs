@@ -204,6 +204,7 @@ pub const VMEDIA_LINK_ENCODER: &[u8] = b"\\DosDevices\\VMediaEncoder";
 pub const VM_ENCODER_ABI_VERSION: u32 = 1;
 pub const VM_ENCODER_CONFIG_CBR: u32 = 1;
 pub const VM_ENCODER_CONFIG_QP_SHIFT: u32 = 8;
+pub const VM_ENCODER_CONFIG_LTR_SHIFT: u32 = 16;
 pub const VM_ENCODER_INPUT_FORCE_KEYFRAME: u32 = 1;
 pub const VM_ENCODER_EVENT_INPUT_DONE: u32 = 1;
 pub const VM_ENCODER_EVENT_OUTPUT_DONE: u32 = 2;

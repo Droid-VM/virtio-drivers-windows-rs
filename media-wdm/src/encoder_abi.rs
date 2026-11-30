@@ -45,7 +45,9 @@ pub fn validate_negotiated_dimensions(c: &VM_ENCODER_CONFIG, width: u32, height:
 pub fn validate_config(c: &VM_ENCODER_CONFIG) -> Result<Nv12Layout, EncoderRequestError> {
     if c.Version != VM_ENCODER_ABI_VERSION { return Err(EncoderRequestError::Version); }
     if c.Size as usize != core::mem::size_of::<VM_ENCODER_CONFIG>() { return Err(EncoderRequestError::Size); }
-    if c.Flags != VM_ENCODER_CONFIG_CBR && c.Flags != 0 && fixed_qp(c.Flags).is_none() {
+    let count = ltr_count(c.Flags);
+    let mode = c.Flags & !(3 << crate::vmedia_abi::VM_ENCODER_CONFIG_LTR_SHIFT);
+    if count > 2 || (mode != VM_ENCODER_CONFIG_CBR && mode != 0 && fixed_qp(mode).is_none()) {
         return Err(EncoderRequestError::Flags);
     }
     let [colorspace, quantization, transfer, reserved] = c.Colorimetry.to_le_bytes();
@@ -72,7 +74,12 @@ pub fn validate_config(c: &VM_ENCODER_CONFIG) -> Result<Nv12Layout, EncoderReque
     Ok(Nv12Layout { y_end:y as u32, uv_end:end as u32, total:end as u32 })
 }
 
+pub fn ltr_count(flags: u32) -> u32 {
+    (flags >> crate::vmedia_abi::VM_ENCODER_CONFIG_LTR_SHIFT) & 3
+}
+
 pub fn fixed_qp(flags: u32) -> Option<u32> {
+    let flags = flags & !(3 << crate::vmedia_abi::VM_ENCODER_CONFIG_LTR_SHIFT);
     let shift = crate::vmedia_abi::VM_ENCODER_CONFIG_QP_SHIFT;
     let encoded = flags >> shift;
     if flags == encoded << shift && (1..=52).contains(&encoded) {

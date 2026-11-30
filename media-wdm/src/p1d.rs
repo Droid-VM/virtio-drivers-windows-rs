@@ -2226,7 +2226,11 @@ pub(crate) unsafe fn configure_encoder_queues(
         configure_encoder_formats(mmio, q0, req_base, resp, host_id, coded_fourcc, config, log)?;
     // V4L2_CID_CODEC_BASE=0x00990900. Both controls are startup parameters.
     encoder_set_control(mmio,q0,req_base,resp,host_id,0x009909CE,
-        if config.Flags&vmedia_abi::VM_ENCODER_CONFIG_CBR!=0{1}else{0},log)?;
+        if config.Flags&vmedia_abi::VM_ENCODER_CONFIG_CBR!=0 || crate::encoder_abi::ltr_count(config.Flags)>0 {1}else{0},log)?;
+    let ltr_count = crate::encoder_abi::ltr_count(config.Flags);
+    if ltr_count > 0 {
+        encoder_set_control(mmio, q0, req_base, resp, host_id, 0x00990900 + 232, ltr_count, log)?;
+    }
     encoder_set_control(mmio,q0,req_base,resp,host_id,0x009909CF,config.Bitrate,log)?;
     encoder_set_control(mmio,q0,req_base,resp,host_id,0x009909CB,config.GopFrames,log)?;
     if let Some(qp) = crate::encoder_abi::fixed_qp(config.Flags) {

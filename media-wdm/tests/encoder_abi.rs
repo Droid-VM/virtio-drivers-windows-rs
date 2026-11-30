@@ -47,7 +47,7 @@ fn config_rejects_unknown_mode_bits() {
         for mode in [0, VM_ENCODER_CONFIG_CBR] {
             let mut c = config();
             c.Flags = mode | (1u32 << bit);
-            if mode == 0 && (8..=13).contains(&bit) { continue; }
+            if (16..=17).contains(&bit) || (mode == 0 && (8..=13).contains(&bit)) { continue; }
             assert_eq!(validate_config(&c), Err(EncoderRequestError::Flags));
         }
     }
