@@ -1065,7 +1065,7 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
             // retry once the adapter has been restarted.
             let Some(chan) = gpu.queue_channel() else {
                 error!("{}: channel not available during map-aperture (resetting?)", function!());
-                return STATUS::REINITIALIZATION_NEEDED.to_u32();
+                return STATUS::SUCCESS.to_u32();  /* no-op: VIDMM rejects REINITIALIZATION_NEEDED (0x10E) */
             };
             let (detach_dma, attach_dma) = dmabuf.split_at_mut(detach_len);
             let detach = Command::detach_backing(&chan, res_id, detach_dma);
@@ -1106,7 +1106,7 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
             build_paging_buffer.pDmaBuffer = unsafe { build_paging_buffer.pDmaBuffer.byte_add(needed) };
             let Some(chan) = gpu.queue_channel() else {
                 error!("{}: channel not available during detach (resetting?)", function!());
-                return STATUS::REINITIALIZATION_NEEDED.to_u32();
+                return STATUS::SUCCESS.to_u32();  /* no-op: VIDMM rejects REINITIALIZATION_NEEDED (0x10E) */
             };
             let cmd = Command::detach_backing(&chan, res_id, dmabuf);
 
@@ -1233,7 +1233,7 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
                     build_paging_buffer.pDmaBuffer = unsafe { build_paging_buffer.pDmaBuffer.byte_add(needed) };
                     let Some(chan) = gpu.queue_channel() else {
                         error!("{}: channel not available during attach (resetting?)", function!());
-                        return STATUS::REINITIALIZATION_NEEDED.to_u32();
+                        return STATUS::SUCCESS.to_u32();  /* no-op: VIDMM rejects REINITIALIZATION_NEEDED (0x10E) */
                     };
                     let Some(cmd) = Command::attach_backing_virtual(&chan, &alloc, dmabuf) else {
                         error!("{}: failed to attach backing for {:?}", function!(), alloc);
