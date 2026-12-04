@@ -291,6 +291,8 @@ fn flush_registry_log(device: wdf::WDFDEVICE, value_name: &[u8], bytes: &[u8]) {
     if len == 0 {
         return;
     }
+    // Keep the newest lines: the buffer is oldest-first.
+    let bytes = &bytes[bytes.len() - len..];
     let mut utf16: Vec<u16> = Vec::with_capacity(len + 1);
     for &b in &bytes[..len] {
         utf16.push(b as u16);
@@ -371,6 +373,9 @@ static mut IOLOG_BUF: [u8; IOLOG_CAP] = [0; IOLOG_CAP];
 static mut IOLOG_LEN: usize = 0;
 static mut IOLOG_LOCK: wdm::KSPIN_LOCK = 0;
 static LAST_FLUSH_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Bytes ever appended (IOLOG_LEN stops growing once the buffer rolls over, so
+/// the flush threshold has to count appends, not the current length).
+static mut IOLOG_TOTAL: usize = 0;
 static IOCTL_TICK: AtomicUsize = AtomicUsize::new(0);
 static IOCTL_FOREIGN_LOGS: AtomicUsize = AtomicUsize::new(0);
 
@@ -386,6 +391,7 @@ fn io_log_reset() {
     unsafe {
         let irql = wdm::KeAcquireSpinLockRaiseToDpc(ptr::addr_of_mut!(IOLOG_LOCK));
         IOLOG_LEN = 0;
+        IOLOG_TOTAL = 0;
         wdm::KeReleaseSpinLock(ptr::addr_of_mut!(IOLOG_LOCK), irql);
     }
     LAST_FLUSH_LEN.store(0, Ordering::Relaxed);
@@ -415,20 +421,21 @@ fn io_log_line(s: &str) {
             ptr::copy_nonoverlapping(s.as_ptr(), buf.add(len), s.len());
             ptr::copy_nonoverlapping(b"\r\n".as_ptr(), buf.add(len + s.len()), 2);
             IOLOG_LEN = len + need;
+            IOLOG_TOTAL = IOLOG_TOTAL.wrapping_add(need);
         }
         wdm::KeReleaseSpinLock(ptr::addr_of_mut!(IOLOG_LOCK), irql);
     }
 }
 
 fn io_log_flush_due(len: usize, force: bool) -> bool {
-    force || len.saturating_sub(LAST_FLUSH_LEN.load(Ordering::Relaxed)) >= 4096
+    force || len.wrapping_sub(LAST_FLUSH_LEN.load(Ordering::Relaxed)) >= 4096
 }
 
 fn io_log_flush(device: wdf::WDFDEVICE, force: bool) {
     if !force {
         let due = unsafe {
             let irql = wdm::KeAcquireSpinLockRaiseToDpc(ptr::addr_of_mut!(IOLOG_LOCK));
-            let due = io_log_flush_due(IOLOG_LEN, false);
+            let due = io_log_flush_due(IOLOG_TOTAL, false);
             wdm::KeReleaseSpinLock(ptr::addr_of_mut!(IOLOG_LOCK), irql);
             due
         };
@@ -438,13 +445,15 @@ fn io_log_flush(device: wdf::WDFDEVICE, force: bool) {
     }
 
     let mut copy: Vec<u8> = Vec::new();
+    let total;
     if copy.try_reserve_exact(IOLOG_CAP).is_err() {
         return;
     }
     unsafe {
         let irql = wdm::KeAcquireSpinLockRaiseToDpc(ptr::addr_of_mut!(IOLOG_LOCK));
         let len = IOLOG_LEN;
-        if !io_log_flush_due(len, force) {
+        total = IOLOG_TOTAL;
+        if !io_log_flush_due(total, force) {
             wdm::KeReleaseSpinLock(ptr::addr_of_mut!(IOLOG_LOCK), irql);
             return;
         }
@@ -453,7 +462,7 @@ fn io_log_flush(device: wdf::WDFDEVICE, force: bool) {
         copy.copy_from_slice(core::slice::from_raw_parts(buf, len));
         wdm::KeReleaseSpinLock(ptr::addr_of_mut!(IOLOG_LOCK), irql);
     }
-    LAST_FLUSH_LEN.store(copy.len(), Ordering::Relaxed);
+    LAST_FLUSH_LEN.store(total, Ordering::Relaxed);
     flush_registry_log(device, b"VirtioMediaIoctlLog", &copy);
 }
 
@@ -2478,6 +2487,7 @@ unsafe fn ioctl_encoder_close(
 unsafe fn close_encoder_owner(live:&mut LiveState,token:u32)->(u32,usize){
     if !live.encoder.owns(token){return(ST_SUCCESS,0)}
     irq::log_summary(live.io.mmio.wdf_device,"ENC-CLOSE");
+    io_log_flush(live.io.mmio.wdf_device,true);
     irq::set_notify(live.io.mmio.wdf_device,None);
     if let Some(maps)=live.encoder_inputs.take(){p1d::unmap_encoder_inputs(maps,wdm::IoGetCurrentProcess() as usize)}
     if live.io.mmio.poisoned(){
