@@ -56,11 +56,13 @@ pub const VMEDIA_ABI_VERSION: u32 = 1;
 /// place would make a new UMD's access unit start 8 bytes too early on an old
 /// driver.  A **zero token means "legacy client"**: it is accepted only while
 /// exactly one session is open, and every such request is counted and logged.
-pub const VMEDIA_DRIVER_VERSION: u32 = 0x0001_0032;
+pub const VMEDIA_DRIVER_VERSION: u32 = 0x0001_0033;
 /// First version whose encoder takes a padded luma plane (`UVOffset` past `YStride * Height`):
 /// the frame goes to the device at the padded height with the visible rows as its crop.
 pub const VMEDIA_ENCODER_PAD_MIN_VERSION: u32 = 0x0001_0032;
 pub const VMEDIA_TAG_MIN_VERSION: u32 = 0x0001_001A;
+/// First version with `VM_IOCTL_ENC_SET_NOTIFY`.
+pub const VMEDIA_ENCODER_NOTIFY_MIN_VERSION: u32 = 0x0001_0033;
 
 /// SESSION-OWNERSHIP (1.0.0.24): first driver version that accepts the
 /// `SessionToken` field of the extended input structs and the
@@ -185,6 +187,11 @@ pub const VM_IOCTL_ENC_MAP_INPUTS: u32 = 0x00222050;
 /// in and out); the caller writes the frame into that slot's mapping, then commits
 /// it with `VM_IOCTL_ENC_QUEUE_INPUT` and `VM_ENCODER_INPUT_IN_PLACE`, no payload.
 pub const VM_IOCTL_ENC_ACQUIRE_INPUT: u32 = 0x00222054;
+/// ENCODER NOTIFY: register (or clear, `Handle` 0) a user-mode auto-reset event
+/// (`VM_ENCODER_NOTIFY` in) that the driver sets whenever the device reports
+/// ring progress, so the client can wait for packets instead of polling
+/// GET_PACKET. Dropped at CLOSE.
+pub const VM_IOCTL_ENC_SET_NOTIFY: u32 = 0x00222058;
 /// `VM_SEND_IN_EX.Flags` of a PREPARE: the client will attach its own picture
 /// buffers (bit 0 is the drain request of a SEND).
 pub const VM_SEND_FLAG_OWNED_CAPTURE: u32 = 0x0000_0002;
@@ -730,6 +737,21 @@ pub struct VM_ENCODER_ACQUIRE {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct VM_ENCODER_NOTIFY {
+    /// VM_ENCODER_ABI_VERSION
+    pub Version: u32,
+    /// structure size; 24 bytes
+    pub Size: u32,
+    /// OPEN session generation token
+    pub SessionToken: u32,
+    /// must be 0
+    pub Reserved0: u32,
+    /// event HANDLE in the caller's process (EVENT_MODIFY_STATE), 0 = clear
+    pub Handle: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct VM_ENCODER_CONTROL {
     /// VM_ENCODER_ABI_VERSION
     pub Version: u32,
@@ -791,6 +813,8 @@ const _: () = {
     assert!(VM_IOCTL_ENC_ACQUIRE_INPUT == 0x00222054);
     assert!(core::mem::size_of::<VM_ENCODER_INPUT_MAP>() == 88);
     assert!(core::mem::size_of::<VM_ENCODER_ACQUIRE>() == 24);
+    assert!(VM_IOCTL_ENC_SET_NOTIFY == 0x00222058);
+    assert!(core::mem::size_of::<VM_ENCODER_NOTIFY>() == 24);
     assert!(core::mem::size_of::<VM_FORMAT_OUT>() == 32);
     assert!(core::mem::size_of::<VM_ATTACH_IN>() == 16);
     assert!(core::mem::size_of::<VM_ATTACH_OUT>() == 16);
@@ -799,7 +823,7 @@ const _: () = {
     // CACHED-POOL (1.0.0.23) bumps the version again -- same layouts, but the
     // read timing changed completely, so the number has to say which binary.
     // SESSION-OWNERSHIP (1.0.0.24) is the first version that reads the token.
-    assert!(VMEDIA_DRIVER_VERSION == 0x00010032);
+    assert!(VMEDIA_DRIVER_VERSION == 0x00010033);
     assert!(VMEDIA_TAG_MIN_VERSION == 0x0001001A);
     assert!(VMEDIA_MULTI_MAPPING_MIN_VERSION == 0x00010016);
     assert!(VMEDIA_SESSION_OWNERSHIP_MIN_VERSION == 0x00010018);

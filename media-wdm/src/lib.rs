@@ -1857,7 +1857,7 @@ fn session_hint_offsets(code: u32) -> (Option<usize>, Option<usize>) {
         vmedia_abi::VM_IOCTL_ENC_CONFIG | vmedia_abi::VM_IOCTL_ENC_QUEUE_INPUT |
         vmedia_abi::VM_IOCTL_ENC_GET_PACKET | vmedia_abi::VM_IOCTL_ENC_DRAIN |
         vmedia_abi::VM_IOCTL_ENC_FLUSH | vmedia_abi::VM_IOCTL_ENC_MAP_INPUTS |
-        vmedia_abi::VM_IOCTL_ENC_ACQUIRE_INPUT => (Some(8), None),
+        vmedia_abi::VM_IOCTL_ENC_ACQUIRE_INPUT | vmedia_abi::VM_IOCTL_ENC_SET_NOTIFY => (Some(8), None),
         _ => (None, None),
     }
 }
@@ -2006,6 +2006,7 @@ unsafe fn handle_ioctl(
             vmedia_abi::VM_IOCTL_ENC_SET_BITRATE => ioctl_encoder_set_bitrate(request,in_len,live),
             vmedia_abi::VM_IOCTL_ENC_MAP_INPUTS => ioctl_encoder_map_inputs(request,in_len,out_len,live),
             vmedia_abi::VM_IOCTL_ENC_ACQUIRE_INPUT => ioctl_encoder_acquire_input(request,in_len,out_len,live),
+            vmedia_abi::VM_IOCTL_ENC_SET_NOTIFY => ioctl_encoder_set_notify(request,in_len,live),
             vmedia_abi::VM_IOCTL_ENC_FLUSH => {
                 let (token, _) = unsafe { session_hints(request, Some(8), None) };
                 if !live.encoder.open || token != live.encoder.token {
@@ -2258,6 +2259,23 @@ unsafe fn ioctl_encoder_acquire_input(request:wdf::WDFREQUEST,in_len:usize,out_l
     }
 }
 
+/// ENC_SET_NOTIFY: runs in the caller's context (like MAP_INPUTS), so the handle
+/// is resolved in its process; the referenced event lives until CLOSE or release.
+unsafe fn ioctl_encoder_set_notify(request:wdf::WDFREQUEST,in_len:usize,live:&mut LiveState)->(u32,usize){
+    if !live.encoder.open{return(ST_INVALID_DEVICE_STATE,0)}
+    let size=size_of::<vmedia_abi::VM_ENCODER_NOTIFY>();
+    let (inp,got)=match request_input(request,size){Ok(v)=>v,Err(st)=>return(st,0)};
+    if inp.is_null()||got!=size||in_len!=size{return(ST_INVALID_PARAMETER,0)}
+    let n=ptr::read_unaligned(inp as *const vmedia_abi::VM_ENCODER_NOTIFY);
+    if n.Version!=vmedia_abi::VM_ENCODER_ABI_VERSION||n.Size as usize!=size||n.Reserved0!=0{return(ST_INVALID_PARAMETER,0)}
+    if n.SessionToken!=live.encoder.token{return(ST_INVALID_DEVICE_STATE,0)}
+    let event=if n.Handle==0{None}else{
+        match wdm::KeEvent::from_usermode_handle(n.Handle as usize as wdm::HANDLE){Ok(e)=>Some(e),Err(_)=>return(ST_INVALID_PARAMETER,0)}
+    };
+    if !irq::set_notify(live.io.mmio.wdf_device,event){return(ST_NOT_SUPPORTED,0)}
+    (ST_SUCCESS,0)
+}
+
 unsafe fn ioctl_encoder_config(
     request: wdf::WDFREQUEST,
     in_len: usize,
@@ -2459,6 +2477,8 @@ unsafe fn ioctl_encoder_close(
 /// local ownership is always retired, never silently reused with old DMA.
 unsafe fn close_encoder_owner(live:&mut LiveState,token:u32)->(u32,usize){
     if !live.encoder.owns(token){return(ST_SUCCESS,0)}
+    irq::log_summary(live.io.mmio.wdf_device,"ENC-CLOSE");
+    irq::set_notify(live.io.mmio.wdf_device,None);
     if let Some(maps)=live.encoder_inputs.take(){p1d::unmap_encoder_inputs(maps,wdm::IoGetCurrentProcess() as usize)}
     if live.io.mmio.poisoned(){
         let _=live.encoder.clear(token);

@@ -49,7 +49,7 @@
 //! printed from [`log_summary`] on PASSIVE_LEVEL.
 
 use core::fmt::Write as _;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicPtr, AtomicU32};
 
 use super::*;
 
@@ -142,6 +142,14 @@ struct IrqCell {
     busy_stalls: AtomicU64,
     /// Consecutive timeouts, reset by every delivered interrupt.
     consecutive: AtomicU32,
+    /// ENC_SET_NOTIFY: the open session's user-mode event (referenced), set by
+    /// every work item so the client waits for ring progress instead of polling.
+    notify: AtomicPtr<wdm::KeEvent>,
+    /// Work items currently between loading `notify` and setting it; a swap
+    /// waits for this to drain before dropping the old reference.
+    notify_users: AtomicU32,
+    /// Work items that found a registered notify event and set it.
+    notifies: AtomicU64,
 }
 
 const EMPTY_CELL: IrqCell = IrqCell {
@@ -164,6 +172,9 @@ const EMPTY_CELL: IrqCell = IrqCell {
     fallbacks: AtomicU64::new(0),
     busy_stalls: AtomicU64::new(0),
     consecutive: AtomicU32::new(0),
+    notify: AtomicPtr::new(ptr::null_mut()),
+    notify_users: AtomicU32::new(0),
+    notifies: AtomicU64::new(0),
 };
 
 /// One cell per device (decoder and encoder are two separate functions).
@@ -455,6 +466,7 @@ pub(crate) unsafe fn release(device: wdf::WDFDEVICE, log: &mut dyn virtio_media:
         return;
     };
     unsafe { (*cell).armed.store(0, Ordering::SeqCst) };
+    set_notify(device, None);
     if unsafe { (*cell).interrupt }.is_null() {
         vlog(log, format_args!("irq: release without an interrupt object (polling only)"));
         return;
@@ -600,6 +612,34 @@ unsafe extern "C" fn evt_interrupt_work_item(interrupt: wdf::WDFINTERRUPT, _asso
         unsafe { (*cell).consecutive.store(0, Ordering::SeqCst) };
     }
     unsafe { wdm::KeSetEvent(event, 0, 0) };
+    unsafe { (*cell).notify_users.fetch_add(1, Ordering::SeqCst) };
+    let notify = unsafe { (*cell).notify.load(Ordering::SeqCst) };
+    if !notify.is_null() {
+        unsafe { (*notify).set() };
+        unsafe { (*cell).notifies.fetch_add(1, Ordering::Relaxed) };
+    }
+    unsafe { (*cell).notify_users.fetch_sub(1, Ordering::SeqCst) };
+}
+
+/// Replace the user-mode event set on every interrupt work item (`None` clears
+/// it). Takes over the reference in `event`; the old one is dereferenced once
+/// no work item can still be using it. PASSIVE_LEVEL.
+pub(crate) fn set_notify(device: wdf::WDFDEVICE, event: Option<ptr::NonNull<wdm::KeEvent>>) -> bool {
+    let new = event.map_or(ptr::null_mut(), |e| e.as_ptr());
+    let Some(cell) = (unsafe { cell_for(device) }) else {
+        if let Some(e) = event {
+            unsafe { wdm::KeEvent::destroy(e) };
+        }
+        return false;
+    };
+    let old = unsafe { (*cell).notify.swap(new, Ordering::SeqCst) };
+    if let Some(old) = ptr::NonNull::new(old) {
+        while unsafe { (*cell).notify_users.load(Ordering::SeqCst) } != 0 {
+            core::hint::spin_loop();
+        }
+        unsafe { wdm::KeEvent::destroy(old) };
+    }
+    true
 }
 
 /// One line of interrupt statistics, printed from PASSIVE_LEVEL (device ready,
@@ -613,7 +653,7 @@ pub(crate) fn log_summary(device: wdf::WDFDEVICE, tag: &str) {
     let mut line = virtio_media::LineBuf::new();
     let _ = write!(
         line,
-        "IRQ[{}] msi-x vector=0x{:04X} armed={} irqs={} work={} waits={} wakeups={} timeouts={} worst_dry={} fallbacks={} busy_stalls={}",
+        "IRQ[{}] msi-x vector=0x{:04X} armed={} irqs={} work={} waits={} wakeups={} timeouts={} worst_dry={} fallbacks={} busy_stalls={} notifies={}",
         tag,
         unsafe { (*cell).msix },
         unsafe { (*cell).armed.load(Ordering::SeqCst) } as u8,
@@ -625,6 +665,7 @@ pub(crate) fn log_summary(device: wdf::WDFDEVICE, tag: &str) {
         unsafe { (*cell).worst_dry },
         unsafe { (*cell).fallbacks.load(Ordering::Relaxed) },
         unsafe { (*cell).busy_stalls.load(Ordering::Relaxed) },
+        unsafe { (*cell).notifies.load(Ordering::Relaxed) },
     );
     io_log_line(line.as_str());
 }
