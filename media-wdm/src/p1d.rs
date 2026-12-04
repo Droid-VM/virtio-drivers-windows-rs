@@ -876,6 +876,8 @@ pub(crate) struct LiveState {
     /// not occupy or mutate decoder SessionSlot queue/mapping state.
     pub(crate) encoder: crate::encoder_state::EncoderOwner,
     pub(crate) encoder_slot: crate::encoder_state::EncoderSlot,
+    /// ENCODER IN-PLACE: the session's input slots mapped into its client.
+    pub(crate) encoder_inputs: Option<EncoderInputMaps>,
     /// Next generation token.  Starts at 1 (0 means "no identity") and only
     /// grows, so a token is unique for the life of the device instance.
     pub(crate) next_token: u32,
@@ -921,6 +923,7 @@ impl LiveState {
         }
         ptr::addr_of_mut!((*dst).encoder).write(crate::encoder_state::EncoderOwner::empty());
         ptr::addr_of_mut!((*dst).encoder_slot).write(crate::encoder_state::EncoderSlot::new(4));
+        ptr::addr_of_mut!((*dst).encoder_inputs).write(None);
         macro_rules! field { ($name:ident, $value:expr) => {
             ptr::addr_of_mut!((*dst).$name).write($value);
         }; }
@@ -1041,6 +1044,9 @@ impl Drop for LiveState {
             // behind would keep a user VA pointed at pages this instance is
             // about to unmap.
             let here = wdm::IoGetCurrentProcess() as usize;
+            if let Some(maps) = self.encoder_inputs.take() {
+                unmap_encoder_inputs(maps, here);
+            }
             for i in 0..VMEDIA_MAX_SESSIONS {
                 let open = self.sessions[i].open;
                 let host_id = self.sessions[i].host_id;
@@ -2128,21 +2134,29 @@ pub(crate) unsafe fn queue_encoder_input(
     mmio:&mut Kmmio,q0:&mut virtio_media::Queue,host_id:u32,
     req_base:&virtio_media::Buf,resp:&virtio_media::Buf,pool_va:*mut u8,pool_len:usize,
     state:&mut crate::encoder_state::EncoderSlot,frame:&vmedia_abi::VM_ENCODER_INPUT,
-    payload:&[u8],log:&mut dyn virtio_media::Log,
+    payload:Option<&[u8]>,log:&mut dyn virtio_media::Log,
 )->Result<(),virtio_media::Error>{
     let force=frame.Flags&vmedia_abi::VM_ENCODER_INPUT_FORCE_KEYFRAME!=0;
     // Before the first OUTPUT STREAMON the backend consumes this button without
     // saving it; the first frame is already an IDR. Later requests must precede QBUF.
     let started=state.queue_config().map(|q|q.streamon_mask&1!=0).unwrap_or(false);
-    state.queue_input(frame,payload.len()).map_err(|_|virtio_media::Error::Errno(22))?;
+    // ENCODER IN-PLACE: no payload means the client already wrote `DataSize` bytes
+    // into the slot it reserved (VM_IOCTL_ENC_ACQUIRE_INPUT) through its mapping.
+    let data_len=match payload{Some(p)=>p.len(),None=>frame.DataSize as usize};
+    match payload{
+        Some(_)=>state.queue_input(frame,data_len).map(|_|()),
+        None=>state.commit_input(frame).map(|_|()),
+    }.map_err(|_|virtio_media::Error::Errno(22))?;
     let Some(slot)=state.input_slot(frame.BufferId)else{return Err(virtio_media::Error::Errno(22))};
     let Some(range)=state.pool_range(slot,0)else{let _=state.cancel_input(frame.BufferId);return Err(virtio_media::Error::Errno(22))};
-    if payload.len()>range.buffer_len as usize||range.offset>pool_len as u64||payload.len()>pool_len.saturating_sub(range.offset as usize){
+    if data_len>range.buffer_len as usize||range.offset>pool_len as u64||data_len>pool_len.saturating_sub(range.offset as usize){
         let _=state.cancel_input(frame.BufferId);return Err(virtio_media::Error::Errno(22));
     }
     let dst=unsafe{pool_va.add(range.offset as usize)};
-    unsafe{ptr::copy_nonoverlapping(payload.as_ptr(),dst,payload.len())};
-    if POOL_CACHED.load(Ordering::SeqCst){cache_clean_invalidate_range(dst,payload.len())}
+    if let Some(payload)=payload{unsafe{ptr::copy_nonoverlapping(payload.as_ptr(),dst,data_len)}}
+    // The client's cached user window and this kernel window are the same physical
+    // lines: written back here either way before the host reads them.
+    if POOL_CACHED.load(Ordering::SeqCst){cache_clean_invalidate_range(dst,data_len)}
     let mut req=[0u8;REQ_CAP];
     virtio_media::write_u32(&mut req,0,virtio_media::MEDIA_CMD_IOCTL);
     virtio_media::write_u32(&mut req,8,host_id);
@@ -2150,13 +2164,13 @@ pub(crate) unsafe fn queue_encoder_input(
     let base=16;
     build_buffer(&mut req[base..base+virtio_media::V4L2_BUFFER_SIZE],slot,
         virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,virtio_media::V4L2_MEMORY_MMAP,
-        payload.len() as u32,range.mem_offset,1);
+        data_len as u32,range.mem_offset,1);
     virtio_media::write_u32(&mut req,base+virtio_media::V4L2_BUFFER_FLAGS,virtio_media::V4L2_BUF_FLAG_TIMESTAMP_COPY);
     let ticks=frame.Timestamp;let sec=ticks/10_000_000;let usec=(ticks%10_000_000)/10;
     virtio_media::write_u64(&mut req,base+virtio_media::V4L2_BUFFER_TIMESTAMP,sec);
     virtio_media::write_u64(&mut req,base+virtio_media::V4L2_BUFFER_TIMESTAMP+8,usec);
     let plane=base+virtio_media::V4L2_BUFFER_SIZE;
-    virtio_media::write_u32(&mut req,plane+virtio_media::V4L2_PLANE_BYTESUSED,payload.len() as u32);
+    virtio_media::write_u32(&mut req,plane+virtio_media::V4L2_PLANE_BYTESUSED,data_len as u32);
     virtio_media::write_u32(&mut req,plane+virtio_media::V4L2_PLANE_LENGTH,range.buffer_len);
     virtio_media::write_u32(&mut req,plane+virtio_media::V4L2_PLANE_OFFSET,range.mem_offset);
     if force&&started {
@@ -4194,6 +4208,104 @@ pub(crate) unsafe fn map_frame(
 pub(crate) unsafe fn unmap_frame(m: MappedFrame) {
     wdk::wdm::mm_unmap_locked_pages(&m.mdl, m.va);
     // `m.mdl` drops here: IoFreeMdl only, the pool pages stay the pool's.
+}
+
+/// ENCODER IN-PLACE: every input slot of an encoder session mapped into the
+/// process that asked (`VM_IOCTL_ENC_MAP_INPUTS`), so the client writes each raw
+/// frame straight into the pool instead of passing it through a buffered IOCTL
+/// (two 4-5 MB copies a frame in the kernel). Same windows as [`map_frame`]:
+/// the pool's own PFNs, cached, torn down with the session.
+pub(crate) struct EncoderInputMaps {
+    pub(crate) token: u32,
+    /// `IoGetCurrentProcess` at map time: the VAs mean something only there.
+    pub(crate) process: usize,
+    pub(crate) frames: Vec<MappedFrame>,
+    pub(crate) out: vmedia_abi::VM_ENCODER_INPUT_MAP,
+}
+
+pub(crate) unsafe fn map_encoder_inputs(
+    pool_pa: u64,
+    pool_len: usize,
+    state: &crate::encoder_state::EncoderSlot,
+    token: u32,
+    log: &mut dyn virtio_media::Log,
+) -> Result<EncoderInputMaps, virtio_media::Error> {
+    // A cached user window over a noncached kernel mapping of the same pages
+    // would be mismatched attributes: only on a cached pool.
+    if pool_pa == 0 || !POOL_CACHED.load(Ordering::SeqCst) {
+        return Err(virtio_media::Error::Errno(95));
+    }
+    let count = state.input_buffer_count() as usize;
+    if count == 0 || count > vmedia_abi::VM_ENCODER_MAX_INPUTS {
+        return Err(virtio_media::Error::Errno(22));
+    }
+    let mut maps = EncoderInputMaps {
+        token,
+        process: wdm::IoGetCurrentProcess() as usize,
+        frames: Vec::new(),
+        out: vmedia_abi::VM_ENCODER_INPUT_MAP::default(),
+    };
+    if maps.frames.try_reserve_exact(count).is_err() {
+        return Err(virtio_media::Error::NoMemoryResources);
+    }
+    let mut buffer_len = u32::MAX;
+    for i in 0..count {
+        let Some(range) = state.pool_range(i as u32, 0) else {
+            unmap_encoder_inputs(maps, wdm::IoGetCurrentProcess() as usize);
+            return Err(virtio_media::Error::Errno(22));
+        };
+        let start = range.offset as usize;
+        let map_off = start & !0xFFF;
+        let delta = start - map_off;
+        let map_len = (delta + range.buffer_len as usize + 0xFFF) & !0xFFF;
+        if map_off.checked_add(map_len).map_or(true, |end| end > pool_len) {
+            unmap_encoder_inputs(maps, wdm::IoGetCurrentProcess() as usize);
+            return Err(virtio_media::Error::PoolTooSmall((map_off + map_len) as u64, pool_len as u64));
+        }
+        let first_pfn = (pool_pa >> 12) + (map_off as u64 >> 12);
+        let mut pfns: Vec<u64> = Vec::new();
+        if pfns.try_reserve_exact(map_len >> 12).is_err() {
+            unmap_encoder_inputs(maps, wdm::IoGetCurrentProcess() as usize);
+            return Err(virtio_media::Error::NoMemoryResources);
+        }
+        for p in 0..(map_len >> 12) {
+            pfns.push(first_pfn + p as u64);
+        }
+        let Ok(mdl) = wdk::wdm::MdlOwned::from_locked_pfns(&pfns) else {
+            unmap_encoder_inputs(maps, wdm::IoGetCurrentProcess() as usize);
+            return Err(virtio_media::Error::NoMemoryResources);
+        };
+        let va = match microseh::try_seh(|| {
+            wdk::wdm::mm_map_locked_pages_specify_cache(&mdl, true, wdk::wdm::MEMORY_CACHING_TYPE::MmCached, None)
+        }) {
+            Ok(Some(va)) => va,
+            _ => {
+                vlog(log, format_args!("ENC_MAP_INPUTS: input[{}] user mapping refused", i));
+                unmap_encoder_inputs(maps, wdm::IoGetCurrentProcess() as usize);
+                return Err(virtio_media::Error::NoMemoryResources);
+            }
+        };
+        maps.out.Va[i] = va.as_ptr() as u64 + delta as u64;
+        buffer_len = buffer_len.min(range.buffer_len);
+        maps.frames.push(MappedFrame { mdl, va, len: map_len as u32, index: i as u32, delta: delta as u32 });
+    }
+    maps.out.Version = vmedia_abi::VM_ENCODER_ABI_VERSION;
+    maps.out.Size = core::mem::size_of::<vmedia_abi::VM_ENCODER_INPUT_MAP>() as u32;
+    maps.out.SessionToken = token;
+    maps.out.Count = count as u32;
+    maps.out.BufferLen = buffer_len;
+    vlog(log, format_args!("ENC_MAP_INPUTS: {} input slot(s) of {} bytes mapped cached for token {}", count, buffer_len, token));
+    Ok(maps)
+}
+
+/// ENCODER IN-PLACE: drop the input windows. In another address space a VA cannot
+/// be unmapped from here; only the MDLs go and the VAs die with that process.
+pub(crate) unsafe fn unmap_encoder_inputs(maps: EncoderInputMaps, here: usize) {
+    for frame in maps.frames {
+        if maps.process == here {
+            unmap_frame(frame);
+        }
+    }
 }
 
 fn qpc_zero(t: u64) -> bool {

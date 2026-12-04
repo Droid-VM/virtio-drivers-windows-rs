@@ -169,6 +169,9 @@ pub struct EncoderSlot {
     input_capacity: usize,
     input_ids: [u32; MAX_ENCODER_INPUTS],
     input_used: [bool; MAX_ENCODER_INPUTS],
+    /// ENCODER IN-PLACE: the slot's frame went to the device. A slot reserved by
+    /// `acquire_input` is used but not sent until `commit_input`.
+    input_sent: [bool; MAX_ENCODER_INPUTS],
     inputs_accepted: u32,
     inputs_completed: u32,
     packets_completed: u32,
@@ -181,7 +184,7 @@ impl EncoderSlot {
             Version:0,Size:0,SessionToken:0,Width:0,Height:0,YStride:0,UVStride:0,
             UVOffset:0,FrameRateNum:0,FrameRateDen:0,Bitrate:0,GopFrames:0,Flags:0,Colorimetry:0 },
             layout:Nv12Layout { y_end:0, uv_end:0, total:0 }, input_capacity,
-            input_ids:[0;MAX_ENCODER_INPUTS],input_used:[false;MAX_ENCODER_INPUTS],
+            input_ids:[0;MAX_ENCODER_INPUTS],input_used:[false;MAX_ENCODER_INPUTS],input_sent:[false;MAX_ENCODER_INPUTS],
             inputs_accepted:0,inputs_completed:0,packets_completed:0,terminal_error:0 }
     }
 
@@ -194,7 +197,7 @@ impl EncoderSlot {
         self.format_ready=false;self.input_sizeimage=0;self.input_stride=0;self.output_sizeimage=0;
         self.queues=None;self.pending_packet=None;self.input_buffer_count=0;self.output_buffer_count=0;
         self.draining=false;self.drained=false;self.empty_drain_pending=false;self.inputs_accepted=0;self.inputs_completed=0;
-        self.input_ids=[0;MAX_ENCODER_INPUTS];self.input_used=[false;MAX_ENCODER_INPUTS];
+        self.input_ids=[0;MAX_ENCODER_INPUTS];self.input_used=[false;MAX_ENCODER_INPUTS];self.input_sent=[false;MAX_ENCODER_INPUTS];
         self.packets_completed=0;self.terminal_error=0;
         Ok(layout)
     }
@@ -202,7 +205,7 @@ impl EncoderSlot {
     pub fn abort_configure(&mut self){
         self.configured=false;self.format_ready=false;self.input_sizeimage=0;self.input_stride=0;
         self.output_sizeimage=0;self.queues=None;self.pending_packet=None;self.pool_ranges.clear();self.input_buffer_count=0;
-        self.output_buffer_count=0;self.input_ids=[0;MAX_ENCODER_INPUTS];self.input_used=[false;MAX_ENCODER_INPUTS];
+        self.output_buffer_count=0;self.input_ids=[0;MAX_ENCODER_INPUTS];self.input_used=[false;MAX_ENCODER_INPUTS];self.input_sent=[false;MAX_ENCODER_INPUTS];
         self.inputs_accepted=0;self.inputs_completed=0;self.packets_completed=0;self.draining=false;self.drained=false;self.empty_drain_pending=false;
     }
 
@@ -257,9 +260,34 @@ impl EncoderSlot {
             return Err(EncoderStateError::QueueFull);
         };
         self.inputs_accepted=self.inputs_accepted.checked_add(1).ok_or(EncoderStateError::CounterOverflow)?;
-        self.input_ids[index]=frame.BufferId;self.input_used[index]=true;
+        self.input_ids[index]=frame.BufferId;self.input_used[index]=true;self.input_sent[index]=true;
         Ok(frame.BufferId)
     }
+
+    /// ENCODER IN-PLACE: reserve a free slot for `frame.BufferId` as `queue_input`
+    /// accepts one, but not yet sent: the client writes the frame into the slot's
+    /// mapping first, then `commit_input`s it.
+    pub fn acquire_input(&mut self, frame: &VM_ENCODER_INPUT) -> Result<u32, EncoderStateError> {
+        self.queue_input(frame, frame.DataSize as usize)?;
+        let slot=self.input_slot(frame.BufferId).ok_or(EncoderStateError::UnknownInputId)?;
+        self.input_sent[slot as usize]=false;
+        Ok(slot)
+    }
+
+    /// ENCODER IN-PLACE: the reserved slot of `frame.BufferId`, once, with the frame
+    /// header checked as `queue_input` checks it.
+    pub fn commit_input(&mut self, frame: &VM_ENCODER_INPUT) -> Result<u32, EncoderStateError> {
+        if !self.configured { return Err(EncoderStateError::NotConfigured); }
+        if frame.SessionToken!=self.config.SessionToken{return Err(EncoderStateError::BadRequest(EncoderRequestError::SessionToken))}
+        if self.queues.map(|q|q.streamon_mask&2!=0).unwrap_or(false)==false{return Err(EncoderStateError::QueueConfig)}
+        if self.draining || self.drained { return Err(EncoderStateError::Draining); }
+        validate_input(&self.config,frame,frame.DataSize as usize).map_err(EncoderStateError::BadRequest)?;
+        let slot=self.input_slot(frame.BufferId).ok_or(EncoderStateError::UnknownInputId)?;
+        if self.input_sent[slot as usize]{return Err(EncoderStateError::DuplicateInputId)}
+        self.input_sent[slot as usize]=true;
+        Ok(slot)
+    }
+    pub fn input_buffer_count(&self) -> u32 { self.input_buffer_count }
 
     pub fn input_slot(&self,buffer_id:u32)->Option<u32>{
         self.input_ids[..self.input_capacity].iter().zip(self.input_used[..self.input_capacity].iter())
@@ -273,7 +301,7 @@ impl EncoderSlot {
         if !self.configured{return Err(EncoderStateError::NotConfigured)}
         let Some(index)=self.input_ids[..self.input_capacity].iter().zip(self.input_used[..self.input_capacity].iter())
             .position(|(&id,&used)|used&&id==buffer_id)else{return Err(EncoderStateError::UnknownInputId)};
-        self.input_used[index]=false;self.input_ids[index]=0;
+        self.input_used[index]=false;self.input_ids[index]=0;self.input_sent[index]=false;
         self.inputs_accepted=self.inputs_accepted.saturating_sub(1);Ok(())
     }
 
@@ -282,7 +310,7 @@ impl EncoderSlot {
         if self.queues.is_none(){return Err(EncoderStateError::QueueConfig)}
         let Some(index)=self.input_ids[..self.input_capacity].iter().zip(self.input_used[..self.input_capacity].iter())
             .position(|(&id,&used)|used && id==buffer_id) else { return Err(EncoderStateError::UnknownInputId); };
-        self.input_used[index]=false;self.input_ids[index]=0;
+        self.input_used[index]=false;self.input_ids[index]=0;self.input_sent[index]=false;
         self.inputs_completed=self.inputs_completed.checked_add(1).ok_or(EncoderStateError::CounterOverflow)?;
         Ok(())
     }
@@ -320,7 +348,7 @@ impl EncoderSlot {
             return Err(EncoderStateError::BadRequest(EncoderRequestError::SessionToken));
         }
         self.config.SessionToken=replacement_token;self.draining=false;self.drained=false;self.empty_drain_pending=false;self.queues=None;self.pending_packet=None;self.pool_ranges.clear();self.input_buffer_count=0;self.output_buffer_count=0;self.inputs_accepted=0;
-        self.inputs_completed=0;self.input_ids=[0;MAX_ENCODER_INPUTS];self.input_used=[false;MAX_ENCODER_INPUTS];
+        self.inputs_completed=0;self.input_ids=[0;MAX_ENCODER_INPUTS];self.input_used=[false;MAX_ENCODER_INPUTS];self.input_sent=[false;MAX_ENCODER_INPUTS];
         self.packets_completed=0;self.terminal_error=0;
         Ok(())
     }

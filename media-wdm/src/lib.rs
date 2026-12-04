@@ -1856,7 +1856,8 @@ fn session_hint_offsets(code: u32) -> (Option<usize>, Option<usize>) {
         vmedia_abi::VM_IOCTL_ATTACH_CAPTURE => (Some(0), None),
         vmedia_abi::VM_IOCTL_ENC_CONFIG | vmedia_abi::VM_IOCTL_ENC_QUEUE_INPUT |
         vmedia_abi::VM_IOCTL_ENC_GET_PACKET | vmedia_abi::VM_IOCTL_ENC_DRAIN |
-        vmedia_abi::VM_IOCTL_ENC_FLUSH => (Some(8), None),
+        vmedia_abi::VM_IOCTL_ENC_FLUSH | vmedia_abi::VM_IOCTL_ENC_MAP_INPUTS |
+        vmedia_abi::VM_IOCTL_ENC_ACQUIRE_INPUT => (Some(8), None),
         _ => (None, None),
     }
 }
@@ -2003,6 +2004,8 @@ unsafe fn handle_ioctl(
             vmedia_abi::VM_IOCTL_ENC_GET_PACKET => ioctl_encoder_get_packet(request,in_len,out_len,live),
             vmedia_abi::VM_IOCTL_ENC_DRAIN => ioctl_encoder_drain(request,in_len,live),
             vmedia_abi::VM_IOCTL_ENC_SET_BITRATE => ioctl_encoder_set_bitrate(request,in_len,live),
+            vmedia_abi::VM_IOCTL_ENC_MAP_INPUTS => ioctl_encoder_map_inputs(request,in_len,out_len,live),
+            vmedia_abi::VM_IOCTL_ENC_ACQUIRE_INPUT => ioctl_encoder_acquire_input(request,in_len,out_len,live),
             vmedia_abi::VM_IOCTL_ENC_FLUSH => {
                 let (token, _) = unsafe { session_hints(request, Some(8), None) };
                 if !live.encoder.open || token != live.encoder.token {
@@ -2157,14 +2160,101 @@ unsafe fn ioctl_encoder_queue_input(request:wdf::WDFREQUEST,in_len:usize,live:&m
     let (inp,got)=match request_input(request,header){Ok(v)=>v,Err(st)=>return(st,0)};
     if inp.is_null()||got<header||in_len<header{return(ST_BUFFER_TOO_SMALL,0)}
     let frame=ptr::read_unaligned(inp as *const vmedia_abi::VM_ENCODER_INPUT);
-    if frame.Size as usize!=header||frame.DataSize as usize!=got-header||in_len!=got||frame.SessionToken!=live.encoder.token{return(ST_INVALID_PARAMETER,0)}
-    let payload=core::slice::from_raw_parts(inp.add(header),frame.DataSize as usize);
+    // ENCODER IN-PLACE: the frame is already in the slot the client reserved and
+    // wrote through its mapping; the request is the header alone.
+    let in_place=frame.Flags&vmedia_abi::VM_ENCODER_INPUT_IN_PLACE!=0;
+    if in_place&&live.encoder_inputs.as_ref().map(|m|m.token)!=Some(live.encoder.token){return(ST_INVALID_DEVICE_STATE,0)}
+    let carried=if in_place{0}else{frame.DataSize as usize};
+    if frame.Size as usize!=header||carried!=got-header||in_len!=got||frame.SessionToken!=live.encoder.token{return(ST_INVALID_PARAMETER,0)}
+    let payload=if in_place{None}else{Some(core::slice::from_raw_parts(inp.add(header),carried))};
     let req=live.io.req_base();let resp=live.io.resp_base();
     match p1d::queue_encoder_input(&mut live.io.mmio,&mut live.io.q0,live.encoder.host_id,
         &req,&resp,live.io.pool_va,live.io.pool_len,
         &mut live.encoder_slot,&frame,payload,&mut IoLog){
         Ok(())=>(ST_SUCCESS,0),
         Err(e)=>(map_error(e),0),
+    }
+}
+
+/// ENCODER IN-PLACE: map the session's input slots into the caller, once; a
+/// repeated request answers the same windows.
+unsafe fn ioctl_encoder_map_inputs(request:wdf::WDFREQUEST,in_len:usize,out_len:usize,live:&mut LiveState)->(u32,usize){
+    if !live.encoder.open||!live.encoder_slot.counters().queues_configured{return(ST_INVALID_DEVICE_STATE,0)}
+    let size=size_of::<vmedia_abi::VM_ENCODER_CONTROL>();
+    let (inp,got)=match request_input(request,size){Ok(v)=>v,Err(st)=>return(st,0)};
+    if inp.is_null()||got!=size||in_len!=size{return(ST_INVALID_PARAMETER,0)}
+    let control=ptr::read_unaligned(inp as *const vmedia_abi::VM_ENCODER_CONTROL);
+    if let Err(e)=crate::encoder_abi::validate_control(&control,live.encoder.token){
+        return(if e==crate::encoder_abi::EncoderRequestError::SessionToken{ST_INVALID_DEVICE_STATE}else{ST_INVALID_PARAMETER},0)
+    }
+    let osize=size_of::<vmedia_abi::VM_ENCODER_INPUT_MAP>();
+    let (outp,olen)=match request_output(request,osize){Ok(v)=>v,Err(st)=>return(st,0)};
+    if olen<osize||out_len<osize{return(ST_BUFFER_TOO_SMALL,0)}
+    let here=wdm::IoGetCurrentProcess() as usize;
+    if let Some(m)=live.encoder_inputs.as_ref(){
+        if m.token==live.encoder.token&&m.process==here{
+            ptr::write_unaligned(outp as *mut vmedia_abi::VM_ENCODER_INPUT_MAP,m.out);
+            return(ST_SUCCESS,osize)
+        }
+    }
+    if let Some(old)=live.encoder_inputs.take(){p1d::unmap_encoder_inputs(old,here)}
+    match p1d::map_encoder_inputs(live.io.pool_pa,live.io.pool_len,&live.encoder_slot,live.encoder.token,&mut IoLog){
+        Ok(maps)=>{
+            ptr::write_unaligned(outp as *mut vmedia_abi::VM_ENCODER_INPUT_MAP,maps.out);
+            live.encoder_inputs=Some(maps);
+            (ST_SUCCESS,osize)
+        }
+        Err(e)=>(map_error(e),0),
+    }
+}
+
+/// ENCODER IN-PLACE: reserve a free input slot for `BufferId`. Input slots come
+/// back as the device's input-done events are harvested; those that wait behind
+/// a coded packet stay queued for GET_PACKET.
+unsafe fn ioctl_encoder_acquire_input(request:wdf::WDFREQUEST,in_len:usize,out_len:usize,live:&mut LiveState)->(u32,usize){
+    if !live.encoder.open||!live.encoder_slot.counters().queues_configured{return(ST_INVALID_DEVICE_STATE,0)}
+    if live.encoder_inputs.as_ref().map(|m|m.token)!=Some(live.encoder.token){return(ST_INVALID_DEVICE_STATE,0)}
+    let size=size_of::<vmedia_abi::VM_ENCODER_ACQUIRE>();
+    let (inp,got)=match request_input(request,size){Ok(v)=>v,Err(st)=>return(st,0)};
+    if inp.is_null()||got!=size||in_len!=size{return(ST_INVALID_PARAMETER,0)}
+    let mut acquire=ptr::read_unaligned(inp as *const vmedia_abi::VM_ENCODER_ACQUIRE);
+    if acquire.Version!=vmedia_abi::VM_ENCODER_ABI_VERSION||acquire.Size as usize!=size||acquire.Reserved0!=0{return(ST_INVALID_PARAMETER,0)}
+    if acquire.SessionToken!=live.encoder.token{return(ST_INVALID_DEVICE_STATE,0)}
+    let (outp,olen)=match request_output(request,size){Ok(v)=>v,Err(st)=>return(st,0)};
+    if olen<size||out_len<size{return(ST_BUFFER_TOO_SMALL,0)}
+    // A header as QUEUE_INPUT will commit it, so the reservation is checked the same way.
+    let cfg=live.encoder_slot.negotiated_config();
+    let frame=vmedia_abi::VM_ENCODER_INPUT{
+        Version:vmedia_abi::VM_ENCODER_ABI_VERSION,Size:size_of::<vmedia_abi::VM_ENCODER_INPUT>() as u32,
+        SessionToken:acquire.SessionToken,BufferId:acquire.BufferId,DataSize:live.encoder_slot.layout().total,
+        Flags:vmedia_abi::VM_ENCODER_INPUT_IN_PLACE,Timestamp:0,YOffset:0,UVOffset:cfg.UVOffset,
+        YStride:cfg.YStride,UVStride:cfg.UVStride,Reserved0:0,Reserved1:0,
+    };
+    // Every input done so far frees its slot; a packet met on the way is kept for
+    // GET_PACKET exactly as GET_PACKET would have kept it.
+    while live.encoder_slot.pending_packet().is_none(){
+        let notice=live.io.mmio.events.as_mut().and_then(|e|e.pop_encoder_notice(live.encoder.host_id,live.encoder.token));
+        match notice{
+            None=>break,
+            Some(p1d::EncoderNotice::InputDone{index,..})=>{
+                let Some(id)=live.encoder_slot.input_buffer_id(index)else{return(ST_INVALID_DEVICE_STATE,0)};
+                if live.encoder_slot.input_done(id).is_err(){return(ST_INVALID_DEVICE_STATE,0)}
+            }
+            Some(p1d::EncoderNotice::Error(errno))=>return(map_error(virtio_media::Error::Errno(errno)),0),
+            Some(p1d::EncoderNotice::Other)=>{}
+            Some(p1d::EncoderNotice::Packet{index,bytesused,timestamp,timestamp_valid,keyframe,last})=>{
+                if live.encoder_slot.set_pending_packet(crate::encoder_state::EncoderPendingPacket{index,bytesused,timestamp_us:timestamp,timestamp_valid,keyframe,last}).is_err(){return(ST_INVALID_DEVICE_STATE,0)}
+            }
+        }
+    }
+    match live.encoder_slot.acquire_input(&frame){
+        Ok(slot)=>{
+            acquire.Slot=slot;
+            ptr::write_unaligned(outp as *mut vmedia_abi::VM_ENCODER_ACQUIRE,acquire);
+            (ST_SUCCESS,size)
+        }
+        Err(crate::encoder_state::EncoderStateError::QueueFull)=>(ST_DEVICE_BUSY,0),
+        Err(_)=>(ST_INVALID_PARAMETER,0),
     }
 }
 
@@ -2368,6 +2458,7 @@ unsafe fn ioctl_encoder_close(
 /// local ownership is always retired, never silently reused with old DMA.
 unsafe fn close_encoder_owner(live:&mut LiveState,token:u32)->(u32,usize){
     if !live.encoder.owns(token){return(ST_SUCCESS,0)}
+    if let Some(maps)=live.encoder_inputs.take(){p1d::unmap_encoder_inputs(maps,wdm::IoGetCurrentProcess() as usize)}
     if live.io.mmio.poisoned(){
         let _=live.encoder.clear(token);
         io_log_line("encoder CLOSE: retired file owner; poisoned transport requires device recovery");

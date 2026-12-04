@@ -174,6 +174,14 @@ pub const VM_IOCTL_PREPARE: u32 = 0x00222044;
 /// handle going away): the client must keep the memory until then.
 pub const VM_IOCTL_WAIT_FORMAT: u32 = 0x00222048;
 pub const VM_IOCTL_ATTACH_CAPTURE: u32 = 0x0022204C;
+/// ENCODER IN-PLACE: map every encoder input slot of the session into the caller
+/// (`VM_ENCODER_CONTROL` in, `VM_ENCODER_INPUT_MAP` out); the mappings live until
+/// the session closes.
+pub const VM_IOCTL_ENC_MAP_INPUTS: u32 = 0x00222050;
+/// ENCODER IN-PLACE: reserve a free input slot for `BufferId` (`VM_ENCODER_ACQUIRE`
+/// in and out); the caller writes the frame into that slot's mapping, then commits
+/// it with `VM_IOCTL_ENC_QUEUE_INPUT` and `VM_ENCODER_INPUT_IN_PLACE`, no payload.
+pub const VM_IOCTL_ENC_ACQUIRE_INPUT: u32 = 0x00222054;
 /// `VM_SEND_IN_EX.Flags` of a PREPARE: the client will attach its own picture
 /// buffers (bit 0 is the drain request of a SEND).
 pub const VM_SEND_FLAG_OWNED_CAPTURE: u32 = 0x0000_0002;
@@ -207,6 +215,11 @@ pub const VM_ENCODER_CONFIG_QP_SHIFT: u32 = 8;
 pub const VM_ENCODER_CONFIG_LTR_SHIFT: u32 = 16;
 pub const VM_ENCODER_INPUT_LTR_SHIFT: u32 = 8;
 pub const VM_ENCODER_INPUT_FORCE_KEYFRAME: u32 = 1;
+/// The frame is already in the reserved input slot: the request carries no payload,
+/// `DataSize` is the bytes written there.
+pub const VM_ENCODER_INPUT_IN_PLACE: u32 = 2;
+/// Most input slots a session has (`encoder_state::MAX_ENCODER_INPUTS`).
+pub const VM_ENCODER_MAX_INPUTS: usize = 8;
 pub const VM_ENCODER_EVENT_INPUT_DONE: u32 = 1;
 pub const VM_ENCODER_EVENT_OUTPUT_DONE: u32 = 2;
 pub const VM_ENCODER_EVENT_DRAIN_DONE: u32 = 3;
@@ -678,6 +691,42 @@ pub struct VM_ENCODER_RATE_CONTROL {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct VM_ENCODER_INPUT_MAP {
+    /// VM_ENCODER_ABI_VERSION
+    pub Version: u32,
+    /// structure size; 88 bytes
+    pub Size: u32,
+    /// OPEN session generation token
+    pub SessionToken: u32,
+    /// input slots mapped, `Va[0..Count]`
+    pub Count: u32,
+    /// bytes writable at each `Va`
+    pub BufferLen: u32,
+    /// must be 0
+    pub Reserved0: u32,
+    /// slot i's first byte in the caller's address space (cached)
+    pub Va: [u64; VM_ENCODER_MAX_INPUTS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VM_ENCODER_ACQUIRE {
+    /// VM_ENCODER_ABI_VERSION
+    pub Version: u32,
+    /// structure size; 24 bytes
+    pub Size: u32,
+    /// OPEN session generation token
+    pub SessionToken: u32,
+    /// client input buffer identity, committed later by QUEUE_INPUT
+    pub BufferId: u32,
+    /// out: the reserved slot, an index into `VM_ENCODER_INPUT_MAP::Va`
+    pub Slot: u32,
+    /// must be 0
+    pub Reserved0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct VM_ENCODER_CONTROL {
     /// VM_ENCODER_ABI_VERSION
     pub Version: u32,
@@ -735,6 +784,10 @@ const _: () = {
     assert!(VM_IOCTL_PREPARE == 0x00222044);
     assert!(VM_IOCTL_WAIT_FORMAT == 0x00222048);
     assert!(VM_IOCTL_ATTACH_CAPTURE == 0x0022204C);
+    assert!(VM_IOCTL_ENC_MAP_INPUTS == 0x00222050);
+    assert!(VM_IOCTL_ENC_ACQUIRE_INPUT == 0x00222054);
+    assert!(core::mem::size_of::<VM_ENCODER_INPUT_MAP>() == 88);
+    assert!(core::mem::size_of::<VM_ENCODER_ACQUIRE>() == 24);
     assert!(core::mem::size_of::<VM_FORMAT_OUT>() == 32);
     assert!(core::mem::size_of::<VM_ATTACH_IN>() == 16);
     assert!(core::mem::size_of::<VM_ATTACH_OUT>() == 16);
