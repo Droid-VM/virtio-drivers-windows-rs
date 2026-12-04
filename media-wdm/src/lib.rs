@@ -2409,8 +2409,9 @@ unsafe fn ioctl_encoder_get_packet(
                     info.Timestamp=timestamp.saturating_mul(10);
                     unsafe{ptr::write_unaligned(outp as *mut vmedia_abi::VM_ENCODER_PACKET_INFO,info);if bytesused!=0{ptr::copy_nonoverlapping(src,outp.add(size_of::<vmedia_abi::VM_ENCODER_PACKET_INFO>()),bytesused as usize)}}
                     if !drain_done{
-                        let req=live.io.req_base();let resp=live.io.resp_base();
-                        if p1d::requeue_encoder_capture(&mut live.io.mmio,&mut live.io.q0,&req,&resp,live.encoder.host_id,&live.encoder_slot,index,&mut IoLog).is_err(){return(ST_INVALID_DEVICE_STATE,0)}
+                        // Async: the packet is the client's now; the buffer's way back to the
+                        // device needs no answer before this returns.
+                        if p1d::requeue_encoder_capture_async(&mut live.io.mmio,&mut live.io.q0,live.encoder.host_id,&live.encoder_slot,index,&mut IoLog).is_err(){return(ST_INVALID_DEVICE_STATE,0)}
                         if live.encoder_slot.packet_done().is_err(){return(ST_INVALID_DEVICE_STATE,0)}
                     }
                     if drain_done && live.encoder_slot.complete_drain().is_err(){return(ST_INVALID_DEVICE_STATE,0)}

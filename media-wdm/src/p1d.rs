@@ -1399,9 +1399,26 @@ unsafe fn qbuf(
     log: &mut dyn virtio_media::Log,
 ) -> Result<(), virtio_media::Error> {
     let mut req = [0u8; REQ_CAP];
-    virtio_media::write_u32(&mut req, 0, virtio_media::MEDIA_CMD_IOCTL);
-    virtio_media::write_u32(&mut req, 8, session_id);
-    virtio_media::write_u32(&mut req, 12, virtio_media::V4L2_IOCTL_QBUF);
+    let len = build_qbuf_req(&mut req, session_id, type_, index, mem_offset, sizeimage, bytesused, tag);
+    let mut out = [0u8; 256];
+    submit_req(mmio, q, req_base, resp, &req[..len], &mut out, COMMAND_SPINS, log)?;
+    Ok(())
+}
+
+/// The `VIRTIO_MEDIA_CMD_IOCTL(QBUF)` request for one single-plane MMAP buffer; returns its length.
+fn build_qbuf_req(
+    req: &mut [u8; REQ_CAP],
+    session_id: u32,
+    type_: u32,
+    index: u32,
+    mem_offset: u32,
+    sizeimage: u32,
+    bytesused: u32,
+    tag: u64,
+) -> usize {
+    virtio_media::write_u32(req, 0, virtio_media::MEDIA_CMD_IOCTL);
+    virtio_media::write_u32(req, 8, session_id);
+    virtio_media::write_u32(req, 12, virtio_media::V4L2_IOCTL_QBUF);
     let base = 16;
     build_buffer(
         &mut req[base..base + virtio_media::V4L2_BUFFER_SIZE],
@@ -1412,17 +1429,14 @@ unsafe fn qbuf(
         mem_offset,
         1,
     );
-    let tag = if virtio_media::read_u32(&req, base + virtio_media::V4L2_BUFFER_TYPE) == virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE { tag } else { 0 };
-    virtio_media::write_u64(&mut req, base + virtio_media::V4L2_BUFFER_TIMESTAMP, tag / 1_000_000);
-    virtio_media::write_u64(&mut req, base + virtio_media::V4L2_BUFFER_TIMESTAMP + 8, tag % 1_000_000);
+    let tag = if virtio_media::read_u32(req, base + virtio_media::V4L2_BUFFER_TYPE) == virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE { tag } else { 0 };
+    virtio_media::write_u64(req, base + virtio_media::V4L2_BUFFER_TIMESTAMP, tag / 1_000_000);
+    virtio_media::write_u64(req, base + virtio_media::V4L2_BUFFER_TIMESTAMP + 8, tag % 1_000_000);
     let plane = base + virtio_media::V4L2_BUFFER_SIZE;
-    virtio_media::write_u32(&mut req, plane + virtio_media::V4L2_PLANE_BYTESUSED, bytesused);
-    virtio_media::write_u32(&mut req, plane + virtio_media::V4L2_PLANE_LENGTH, sizeimage);
-    virtio_media::write_u32(&mut req, plane + virtio_media::V4L2_PLANE_OFFSET, mem_offset);
-    let len = base + virtio_media::V4L2_BUFFER_SIZE + virtio_media::V4L2_PLANE_SIZE;
-    let mut out = [0u8; 256];
-    submit_req(mmio, q, req_base, resp, &req[..len], &mut out, COMMAND_SPINS, log)?;
-    Ok(())
+    virtio_media::write_u32(req, plane + virtio_media::V4L2_PLANE_BYTESUSED, bytesused);
+    virtio_media::write_u32(req, plane + virtio_media::V4L2_PLANE_LENGTH, sizeimage);
+    virtio_media::write_u32(req, plane + virtio_media::V4L2_PLANE_OFFSET, mem_offset);
+    base + virtio_media::V4L2_BUFFER_SIZE + virtio_media::V4L2_PLANE_SIZE
 }
 
 /// 1.0.0.12 diagnostics: milliseconds since `t0` (QPC), 0.0 if the counter is
@@ -2148,6 +2162,26 @@ pub(crate) unsafe fn requeue_encoder_capture(
     let range=state.pool_range(index,1).ok_or(virtio_media::Error::EventIndex(index))?;
     qbuf(mmio,q0,req,resp,host,virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
         index,range.mem_offset,range.buffer_len,0,0,log)
+}
+
+/// [`requeue_encoder_capture`] without waiting for the answer: the coded packet goes back to the
+/// client at once instead of after a virtio round trip. The answer is reaped by the next command;
+/// a refused QBUF is remembered for the encoder owner (`VMEDIA_MAX_SESSIONS`), which GET_PACKET
+/// reads with `take_async_err` before it looks for the next packet.
+pub(crate) unsafe fn requeue_encoder_capture_async(
+    mmio:&mut Kmmio,q0:&mut virtio_media::Queue,
+    host:u32,state:&crate::encoder_state::EncoderSlot,index:u32,log:&mut dyn virtio_media::Log,
+)->Result<(),virtio_media::Error>{
+    let q=state.queue_config().ok_or(virtio_media::Error::DeviceStatus(0))?;
+    if index>=q.output_count{return Err(virtio_media::Error::EventIndex(index))}
+    let range=state.pool_range(index,1).ok_or(virtio_media::Error::EventIndex(index))?;
+    let mut req=[0u8;REQ_CAP];
+    let len=build_qbuf_req(&mut req,host,virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+        index,range.mem_offset,range.buffer_len,0,0);
+    let dev=mmio.wdf_device;
+    let mut stall=move||unsafe{irq::wait(dev)};
+    virtio_media::submit_async(mmio,q0,&req[..len],&mut stall,COMMAND_SPINS,VMEDIA_MAX_SESSIONS as u8,log)?;
+    Ok(())
 }
 
 pub(crate) unsafe fn queue_encoder_input(
