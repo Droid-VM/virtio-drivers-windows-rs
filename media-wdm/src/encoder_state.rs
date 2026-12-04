@@ -213,8 +213,9 @@ impl EncoderSlot {
         if !self.configured{return Err(EncoderStateError::NotConfigured)}
         if input_stride<self.config.YStride||output_sizeimage==0{return Err(EncoderStateError::QueueConfig)}
         let mut config=self.config;
+        let rows=crate::encoder_abi::coded_height(&config);
         config.YStride=input_stride;config.UVStride=input_stride;
-        config.UVOffset=input_stride.checked_mul(config.Height).ok_or(EncoderStateError::CounterOverflow)?;
+        config.UVOffset=input_stride.checked_mul(rows).ok_or(EncoderStateError::CounterOverflow)?;
         let layout=validate_config(&config).map_err(EncoderStateError::BadRequest)?;
         if input_sizeimage<layout.total{return Err(EncoderStateError::QueueConfig)}
         self.config=config;self.layout=layout;

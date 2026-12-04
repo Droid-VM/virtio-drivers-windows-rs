@@ -38,9 +38,21 @@ pub fn validate_format_reply_len(used: usize, required: usize) -> Result<(), Enc
 
 pub fn validate_negotiated_dimensions(c: &VM_ENCODER_CONFIG, width: u32, height: u32)
     -> Result<(), EncoderRequestError> {
-    if width != c.Width || height != c.Height { return Err(EncoderRequestError::Dimensions); }
+    if width != c.Width || height != coded_height(c) { return Err(EncoderRequestError::Dimensions); }
     Ok(())
 }
+
+/// Rows of luma before the chroma plane: the frame's `Height`, or more when the client pads the
+/// luma plane (`UVOffset` a larger multiple of `YStride`) so the frame matches a hardware
+/// encoder's own layout and the host can hand it over without a copy. The device is asked for a
+/// frame of this height, with the visible `Height` rows as its crop.
+pub fn coded_height(c: &VM_ENCODER_CONFIG) -> u32 {
+    if c.YStride == 0 { c.Height } else { (c.UVOffset / c.YStride).max(c.Height) }
+}
+
+/// Padding rows a client may ask for: up to the next multiple of 64 (hardware encoders align
+/// luma heights to 16 or 32).
+const MAX_PAD_ROWS: u32 = 64;
 
 pub fn validate_config(c: &VM_ENCODER_CONFIG) -> Result<Nv12Layout, EncoderRequestError> {
     if c.Version != VM_ENCODER_ABI_VERSION { return Err(EncoderRequestError::Version); }
@@ -70,8 +82,15 @@ pub fn validate_config(c: &VM_ENCODER_CONFIG) -> Result<Nv12Layout, EncoderReque
     let uv=uvrows.checked_mul(c.UVStride as u64).ok_or(EncoderRequestError::Overflow)?;
     let end=y.checked_add(uv).ok_or(EncoderRequestError::Overflow)?;
     if y > u32::MAX as u64 || end > u32::MAX as u64 { return Err(EncoderRequestError::Overflow); }
-    if c.UVOffset as u64 != y { return Err(EncoderRequestError::PlaneOffset); }
-    Ok(Nv12Layout { y_end:y as u32, uv_end:end as u32, total:end as u32 })
+    // Chroma right after the visible rows, or after padded ones: a whole number of even rows,
+    // at most MAX_PAD_ROWS of them.
+    let rows = c.UVOffset / c.YStride;
+    if c.UVOffset % c.YStride != 0 || (c.UVOffset as u64) < y || rows & 1 != 0 || rows - c.Height > MAX_PAD_ROWS {
+        return Err(EncoderRequestError::PlaneOffset);
+    }
+    let end = (c.UVOffset as u64).checked_add(uv).ok_or(EncoderRequestError::Overflow)?;
+    if end > u32::MAX as u64 { return Err(EncoderRequestError::Overflow); }
+    Ok(Nv12Layout { y_end:c.UVOffset, uv_end:end as u32, total:end as u32 })
 }
 
 pub fn ltr_count(flags: u32) -> u32 {

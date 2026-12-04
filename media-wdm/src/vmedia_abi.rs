@@ -56,7 +56,10 @@ pub const VMEDIA_ABI_VERSION: u32 = 1;
 /// place would make a new UMD's access unit start 8 bytes too early on an old
 /// driver.  A **zero token means "legacy client"**: it is accepted only while
 /// exactly one session is open, and every such request is counted and logged.
-pub const VMEDIA_DRIVER_VERSION: u32 = 0x0001_0031;
+pub const VMEDIA_DRIVER_VERSION: u32 = 0x0001_0032;
+/// First version whose encoder takes a padded luma plane (`UVOffset` past `YStride * Height`):
+/// the frame goes to the device at the padded height with the visible rows as its crop.
+pub const VMEDIA_ENCODER_PAD_MIN_VERSION: u32 = 0x0001_0032;
 pub const VMEDIA_TAG_MIN_VERSION: u32 = 0x0001_001A;
 
 /// SESSION-OWNERSHIP (1.0.0.24): first driver version that accepts the
@@ -796,7 +799,7 @@ const _: () = {
     // CACHED-POOL (1.0.0.23) bumps the version again -- same layouts, but the
     // read timing changed completely, so the number has to say which binary.
     // SESSION-OWNERSHIP (1.0.0.24) is the first version that reads the token.
-    assert!(VMEDIA_DRIVER_VERSION == 0x00010031);
+    assert!(VMEDIA_DRIVER_VERSION == 0x00010032);
     assert!(VMEDIA_TAG_MIN_VERSION == 0x0001001A);
     assert!(VMEDIA_MULTI_MAPPING_MIN_VERSION == 0x00010016);
     assert!(VMEDIA_SESSION_OWNERSHIP_MIN_VERSION == 0x00010018);

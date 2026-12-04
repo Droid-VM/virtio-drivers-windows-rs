@@ -2030,11 +2030,13 @@ pub(crate) unsafe fn configure_encoder_formats(
 ) -> Result<(u32, u32, u32), virtio_media::Error> {
     let mut fmt = [0u8; virtio_media::V4L2_FORMAT_SIZE];
     let mut out = [0u8; 256];
+    // The frame as the client lays it out, padded rows included; the visible part is the crop.
+    let rows = crate::encoder_abi::coded_height(config);
     build_fmt(
         &mut fmt,
         virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
         config.Width,
-        config.Height,
+        rows,
         virtio_media::V4L2_PIX_FMT_NV12,
         0,
         config.YStride,
@@ -2051,7 +2053,7 @@ pub(crate) unsafe fn configure_encoder_formats(
     let width = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_WIDTH);
     let height = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_HEIGHT);
     if crate::encoder_abi::validate_negotiated_dimensions(config, width, height).is_err() {
-        vlog(log, format_args!("ENC S_FMT OUTPUT dimensions changed: requested={}x{} negotiated={}x{}", config.Width, config.Height, width, height));
+        vlog(log, format_args!("ENC S_FMT OUTPUT dimensions changed: requested={}x{} negotiated={}x{}", config.Width, rows, width, height));
         return Err(virtio_media::Error::Errno(22));
     }
     let input_fourcc = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_PIXELFORMAT);
@@ -2067,7 +2069,7 @@ pub(crate) unsafe fn configure_encoder_formats(
         &mut fmt,
         virtio_media::V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
         config.Width,
-        config.Height,
+        rows,
         coded_fourcc,
         0,
         0,
@@ -2080,8 +2082,26 @@ pub(crate) unsafe fn configure_encoder_formats(
     let width = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_WIDTH);
     let height = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_HEIGHT);
     if crate::encoder_abi::validate_negotiated_dimensions(config, width, height).is_err() {
-        vlog(log, format_args!("ENC S_FMT CAPTURE dimensions changed: requested={}x{} negotiated={}x{}", config.Width, config.Height, width, height));
+        vlog(log, format_args!("ENC S_FMT CAPTURE dimensions changed: requested={}x{} negotiated={}x{}", config.Width, rows, width, height));
         return Err(virtio_media::Error::Errno(22));
+    }
+    if rows != config.Height {
+        // S_SELECTION(OUTPUT, CROP) after both formats (each may reset it): struct
+        // v4l2_selection is type, target, flags, rect{left, top, width, height}, reserved[9].
+        let mut sel = [0u8; 64];
+        let mut sel_out = [0u8; 64];
+        virtio_media::write_u32(&mut sel, 0, virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT);
+        virtio_media::write_u32(&mut sel, 4, 0); // V4L2_SEL_TGT_CROP
+        virtio_media::write_u32(&mut sel, 20, config.Width);
+        virtio_media::write_u32(&mut sel, 24, config.Height);
+        do_ioctl(mmio, q0, req_base, resp, host_id, virtio_media::V4L2_IOCTL_S_SELECTION, &sel, &mut sel_out, log)?;
+        let (w, h) = (virtio_media::read_u32(&sel_out, 20), virtio_media::read_u32(&sel_out, 24));
+        let (l, t) = (virtio_media::read_u32(&sel_out, 12), virtio_media::read_u32(&sel_out, 16));
+        if (l, t, w, h) != (0, 0, config.Width, config.Height) {
+            vlog(log, format_args!("ENC S_SELECTION crop {}x{} of {}x{} became {}x{} at {},{}", config.Width, config.Height, config.Width, rows, w, h, l, t));
+            return Err(virtio_media::Error::Errno(22));
+        }
+        vlog(log, format_args!("ENC frame {}x{} padded to {} rows, crop {}x{}", config.Width, config.Height, rows, w, h));
     }
     let output_fourcc = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_PIXELFORMAT);
     let output_size = virtio_media::read_u32(&out, virtio_media::V4L2_FORMAT_SIZEIMAGE);
