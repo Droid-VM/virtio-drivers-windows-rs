@@ -2241,6 +2241,20 @@ pub(crate) unsafe fn queue_encoder_input(
             return Err(e);
         }
     }
+    let needs_streamon=state.queue_config().map(|q|q.streamon_mask&1==0).unwrap_or(true);
+    if !needs_streamon{
+        // Streaming already: nothing here needs the answer, so the frame goes without
+        // waiting for it (a virtio round trip, ~1 ms). A refused QBUF is latched for the
+        // encoder owner (`VMEDIA_MAX_SESSIONS`) and fails the next GET_PACKET.
+        let len=base+virtio_media::V4L2_BUFFER_SIZE+virtio_media::V4L2_PLANE_SIZE;
+        let dev=mmio.wdf_device;
+        let mut stall=move||unsafe{irq::wait(dev)};
+        if let Err(e)=virtio_media::submit_async(mmio,q0,&req[..len],&mut stall,COMMAND_SPINS,VMEDIA_MAX_SESSIONS as u8,log){
+            let _=state.cancel_input(frame.BufferId);
+            return Err(e)
+        }
+        return Ok(())
+    }
     let mut out=[0u8;256];
     if let Err(e)=do_ioctl(mmio,q0,req_base,resp,host_id,virtio_media::V4L2_IOCTL_QBUF,
         &req[16..base+virtio_media::V4L2_BUFFER_SIZE+virtio_media::V4L2_PLANE_SIZE],&mut out,log){
@@ -2251,8 +2265,7 @@ pub(crate) unsafe fn queue_encoder_input(
         }
         return Err(e)
     }
-    let needs_streamon=state.queue_config().map(|q|q.streamon_mask&1==0).unwrap_or(true);
-    if needs_streamon{
+    {
         if let Err(error)=streamon(mmio,q0,req_base,resp,host_id,virtio_media::V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,"encoder OUTPUT",log){
             let _=state.cancel_input(frame.BufferId);
             reset_encoder_queues(mmio,q0,req_base,resp,host_id,state,log);
