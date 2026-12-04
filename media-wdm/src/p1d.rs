@@ -2208,9 +2208,11 @@ pub(crate) unsafe fn queue_encoder_input(
     }
     let dst=unsafe{pool_va.add(range.offset as usize)};
     if let Some(payload)=payload{unsafe{ptr::copy_nonoverlapping(payload.as_ptr(),dst,data_len)}}
-    // The client's cached user window and this kernel window are the same physical
-    // lines: written back here either way before the host reads them.
-    if POOL_CACHED.load(Ordering::SeqCst){cache_clean_invalidate_range(dst,data_len)}
+    // No cache maintenance for the host: it reads this frame either with its CPU
+    // (a copy, coherent with ours) or through the codec's dma-buf mapping, and the
+    // bitstream from frames left dirty in our cache was byte-identical to the one
+    // from cleaned frames (2560x1260, 300 frames of scroll and of video). Cleaning
+    // 4.9 MB by line was ~1 ms of every QUEUE_INPUT.
     let mut req=[0u8;REQ_CAP];
     virtio_media::write_u32(&mut req,0,virtio_media::MEDIA_CMD_IOCTL);
     virtio_media::write_u32(&mut req,8,host_id);
