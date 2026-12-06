@@ -154,6 +154,8 @@ const BUILD_DATE:    &'static str = env!("BUILD_DATE");
 #[global_allocator]
 static GLOBAL_ALLOC: WdkAllocator = WdkAllocator;
 
+pub(crate) static WDDM24_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn driver_entry(
     driver: *mut DRIVER_OBJECT,
@@ -168,11 +170,10 @@ pub unsafe extern "C" fn driver_entry(
 
     warn!("starting VirtIO GPU {BUILD_VERSION} ({BUILD_DATE})");
 
-    const _: () = assert!(size_of::<DXGK_DRIVERCAPS>() == 0x240);
+    const _: () = assert!(size_of::<DXGK_DRIVERCAPS>() >= 0x240);
 
     let mut initial_data : DRIVER_INITIALIZATION_DATA = unsafe { zeroed() };
-    //initial_data.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_3;
-    initial_data.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
+    initial_data.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_4;
 
     initial_data.DxgkDdiAddDevice = Some(add_device);
     initial_data.DxgkDdiStartDevice = Some(start_device);
@@ -242,14 +243,15 @@ pub unsafe extern "C" fn driver_entry(
     initial_data.DxgkDdiControlInterrupt = Some(control_interrupt);
     initial_data.DxgkDdiGetScanLine = Some(get_scan_line);
 
-    initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = Some(set_vidpn_source_address_with_multiplane_overlay);
+    // Leave MPO DDIs unset (SupportMultiPlaneOverlay = 0); WDDM 2.2+ rejects partial MPO1/2 without MPO3/GetMultiPlaneOverlayCaps.
+    // initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = Some(set_vidpn_source_address_with_multiplane_overlay);
 
     // WDDMv1.3
     initial_data.DxgkDdiGetNodeMetadata = Some(get_node_metadata);
     initial_data.DxgkDdiControlInterrupt2 = Some(control_interrupt2);
     initial_data.DxgkDdiFormatHistoryBuffer = Some(format_history_buffer);
     initial_data.DxgkDdiCalibrateGpuClock = Some(calibrate_gpu_clock);
-    initial_data.DxgkDdiCheckMultiPlaneOverlaySupport = Some(check_multiplane_overlay_support);
+    // initial_data.DxgkDdiCheckMultiPlaneOverlaySupport = Some(check_multiplane_overlay_support);
 
     // WDDMv2
     //initial_data.DxgkDdiRenderGdi = Some(render_gdi);
@@ -258,13 +260,18 @@ pub unsafe extern "C" fn driver_entry(
     initial_data.DxgkDdiGetRootPageTableSize = Some(get_root_page_table_size);
     initial_data.DxgkDdiMapCpuHostAperture = Some(map_cpu_host_aperture);
     initial_data.DxgkDdiUnmapCpuHostAperture = Some(unmap_cpu_host_aperture);
-    initial_data.DxgkDdiCheckMultiPlaneOverlaySupport2 = Some(check_multiplane_overlay_support2);
+    // initial_data.DxgkDdiCheckMultiPlaneOverlaySupport2 = Some(check_multiplane_overlay_support2);
     initial_data.DxgkDdiCreateProcess = Some(create_process);
     initial_data.DxgkDdiDestroyProcess = Some(destroy_process);
-    initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 = Some(set_vidpn_source_address_with_multiplane_overlay2);
+    // initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 = Some(set_vidpn_source_address_with_multiplane_overlay2);
     initial_data.DxgkDdiPowerRuntimeSetDeviceHandle = Some(power_runtime_set_device_handle);
     initial_data.DxgkDdiSetStablePowerState = Some(set_stable_power_state);
     initial_data.DxgkDdiSetVideoProtectedRegion = Some(set_video_protected_region);
+
+    // WDDM 2.1 / 2.2+ display & colorimetry DDIs
+    initial_data.DxgkDdiUpdateMonitorLinkInfo = Some(update_monitor_link_info);
+    initial_data.DxgkDdiSetTimingsFromVidPn = Some(set_timings_from_vidpn);
+    initial_data.DxgkDdiSetTargetAdjustedColorimetry = Some(set_target_adjusted_colorimetry);
 
     // WDDM2.2
     //initial_data.DxgkDdiCreateHwContext = Some(create_hw_context);
@@ -275,8 +282,17 @@ pub unsafe extern "C" fn driver_entry(
     //initial_data.DxgkDdiSwitchToHwContextList = Some(switch_to_hw_context_list);
     //initial_data.DxgkDdiResetHwEngine = Some(reset_hw_engine);
 
-    let status = NtStatus::from(unsafe { DxgkInitialize(driver, registry_path, &mut initial_data) });
+    let mut status = NtStatus::from(unsafe { DxgkInitialize(driver, registry_path, &mut initial_data) });
+    if status.is_success() {
+        WDDM24_ENABLED.store(true, Ordering::Relaxed);
+    } else {
+        warn!("WDDM 2.4 DxgkInitialize failed ({:x?}), falling back to WDDM 2.0", status);
+        initial_data.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
+        status = NtStatus::from(unsafe { DxgkInitialize(driver, registry_path, &mut initial_data) });
+        WDDM24_ENABLED.store(false, Ordering::Relaxed);
+    }
     bringup::record("DxgkInitializeStatus", status.0.to_u32());
+    bringup::record("Wddm24Enabled", WDDM24_ENABLED.load(Ordering::Relaxed) as u32);
 
     if !status.is_success() {
         error!("failed to initialize: {:x?}", status);
@@ -1539,6 +1555,7 @@ unsafe extern "C" fn submit_command(adapter: HANDLE, submit_command: *const DXGK
 }
 
 unsafe extern "C" fn is_supported_vidpn(adapter: HANDLE, is_supported_vidpn: *mut DXGKARG_ISSUPPORTEDVIDPN) -> NTSTATUS {
+    bringup::event("IsSupportedVidPn", 0);
     trace!("{}", function!());
     let gpu = check_handle!(adapter: Adapter);
     let is_supported_vidpn = check_arg!(mut is_supported_vidpn);
@@ -1573,6 +1590,7 @@ unsafe extern "C" fn recommend_vidpn_topology(adapter: HANDLE, recommend_vidpn_t
 }
 
 unsafe extern "C" fn recommend_monitor_modes(adapter: HANDLE, recommend_monitor_modes: *const DXGKARG_RECOMMENDMONITORMODES) -> NTSTATUS {
+    bringup::event("RecommendMonitorModes", 0);
     trace!("{}", function!());
 
     let gpu = check_handle!(adapter: Adapter);
@@ -1588,6 +1606,7 @@ unsafe extern "C" fn recommend_monitor_modes(adapter: HANDLE, recommend_monitor_
 }
 
 unsafe extern "C" fn enum_vidpn_cofunc_modality(adapter: HANDLE, enum_cofunc_modality: *const DXGKARG_ENUMVIDPNCOFUNCMODALITY) -> NTSTATUS {
+    bringup::event("EnumVidPnCofuncModality", 0);
     trace!("{}", function!());
 
     let gpu = check_handle!(adapter: Adapter);
@@ -1630,6 +1649,7 @@ unsafe extern "C" fn set_vidpn_source_address(adapter: HANDLE, set_vidpn_source_
 }
 
 unsafe extern "C" fn commit_vidpn(adapter: HANDLE, commit_vidpn: *const DXGKARG_COMMITVIDPN) -> NTSTATUS {
+    bringup::event("CommitVidPn", 0);
     trace!("{}", function!());
 
     let gpu = check_handle!(adapter: Adapter);
@@ -2075,6 +2095,29 @@ unsafe extern "C" fn power_runtime_set_device_handle(adapter: HANDLE, power_runt
 
 unsafe extern "C" fn set_stable_power_state(adapter: HANDLE, stable_power_state: *const DXGKARG_SETSTABLEPOWERSTATE) {
     error!("{}: not implemented", function!());
+}
+
+unsafe extern "C" fn update_monitor_link_info(_adapter: HANDLE, info: *mut DXGKARG_UPDATEMONITORLINKINFO) -> NTSTATUS {
+    let tid = if !info.is_null() { unsafe { (*info).VideoPresentTargetId } } else { 0xFFFF };
+    bringup::event("UpdateMonitorLinkInfo", tid);
+    STATUS::SUCCESS.to_u32()
+}
+
+unsafe extern "C" fn set_timings_from_vidpn(adapter: HANDLE, arg: *mut DXGKARG_SETTIMINGSFROMVIDPN) -> NTSTATUS {
+    let gpu = check_handle!(adapter: Adapter);
+    let arg = check_arg!(mut arg);
+    bringup::event("SetTimingsFromVidPn", arg.PathCount);
+    let st = match gpu.set_timings_from_vidpn(arg) {
+        Ok(()) => STATUS::SUCCESS.to_u32(),
+        Err(e) => e.to_u32(),
+    };
+    bringup::event("SetTimingsFromVidPnRet", st);
+    st
+}
+
+unsafe extern "C" fn set_target_adjusted_colorimetry(_adapter: HANDLE, target_id: D3DDDI_VIDEO_PRESENT_TARGET_ID, _colorimetry: DXGK_COLORIMETRY) -> NTSTATUS {
+    bringup::event("SetTargetAdjustedColorimetry", target_id);
+    STATUS::SUCCESS.to_u32()
 }
 
 unsafe extern "C" fn set_video_protected_region(adapter: HANDLE, set_video_protected_region: *const DXGKARG_SETVIDEOPROTECTEDREGION) -> NTSTATUS {
