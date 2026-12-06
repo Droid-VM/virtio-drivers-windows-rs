@@ -243,8 +243,11 @@ pub unsafe extern "C" fn driver_entry(
     initial_data.DxgkDdiControlInterrupt = Some(control_interrupt);
     initial_data.DxgkDdiGetScanLine = Some(get_scan_line);
 
-    // Leave MPO DDIs unset (SupportMultiPlaneOverlay = 0); WDDM 2.2+ rejects partial MPO1/2 without MPO3/GetMultiPlaneOverlayCaps.
-    // initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = Some(set_vidpn_source_address_with_multiplane_overlay);
+    // Required even with SupportMultiPlaneOverlay = 0: Windows 11 Sign Out / desktop switch /
+    // driver unload runs VidSchiSetFlipDevice(bDisablePlanes=1) -> VidSchiSubmitDisablePlanesFlip,
+    // which unconditionally invokes DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay at DIRQL
+    // (0xD1 NULL-PC BSOD if unset). Leave CheckMPO/MPO2 unset so SupportMultiPlaneOverlay stays 0.
+    initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay = Some(set_vidpn_source_address_with_multiplane_overlay);
 
     // WDDMv1.3
     initial_data.DxgkDdiGetNodeMetadata = Some(get_node_metadata);
@@ -2063,21 +2066,27 @@ unsafe extern "C" fn destroy_process(adapter: HANDLE, process: HANDLE) -> NTSTAT
     STATUS::SUCCESS.to_u32()
 }
 
-unsafe extern "C" fn set_vidpn_source_address_with_multiplane_overlay(adapter: HANDLE, set_vidpn_source_address_with_multiplane_overlay: *const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY) -> NTSTATUS {
-    let set_vidpn_source_address_with_multiplane_overlay = check_arg!(set_vidpn_source_address_with_multiplane_overlay);
-    error!("{}: not implemented: {:?}", function!(), set_vidpn_source_address_with_multiplane_overlay);
-
-    let planes = slice_from_raw_parts(set_vidpn_source_address_with_multiplane_overlay.pPlanes, set_vidpn_source_address_with_multiplane_overlay.PlaneCount as _);
-
-    let disabling_planes = planes.iter().fold(true, |d, plane| d && plane.Enabled == 0);
-
-    for plane in planes {
-        error!("{}: plane {:?}", function!(), plane);
+unsafe extern "C" fn set_vidpn_source_address_with_multiplane_overlay(
+    _adapter: HANDLE,
+    arg: *const DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY,
+) -> NTSTATUS {
+    // Runs at DIRQL inside KeSynchronizeExecution (VidSchiExecuteMmIoFlipMultiPlaneOverlayAtISR):
+    // must stay lock-free, allocation-free, and log-free on the disable-planes path.
+    if arg.is_null() {
+        return STATUS::INVALID_PARAMETER.to_u32();
+    }
+    let arg = unsafe { &*arg };
+    let count = arg.PlaneCount as usize;
+    if count == 0 {
+        return STATUS::SUCCESS.to_u32();
+    }
+    if arg.pPlanes.is_null() {
+        return STATUS::INVALID_PARAMETER.to_u32();
     }
 
-    // This started failing in WDDM2.something on driver unload for whatever reason
-    if disabling_planes {
-        return STATUS::SUCCESS.to_u32()
+    let planes = slice_from_raw_parts(arg.pPlanes, count);
+    if planes.iter().all(|plane| plane.Enabled == 0) {
+        return STATUS::SUCCESS.to_u32();
     }
 
     STATUS::NOT_IMPLEMENTED.to_u32()
