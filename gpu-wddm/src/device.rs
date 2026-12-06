@@ -413,7 +413,7 @@ impl Device {
                 VIRGL_FORMAT_B8G8R8A8_UNORM | VIRGL_FORMAT_B8G8R8X8_UNORM |
                 VIRGL_FORMAT_B8G8R8A8_SRGB  | VIRGL_FORMAT_B8G8R8X8_SRGB => Some(true),
                 VIRGL_FORMAT_R8G8B8A8_UNORM | VIRGL_FORMAT_R8G8B8X8_UNORM |
-                VIRGL_FORMAT_R8G8B8A8_SRGB => Some(false),
+                VIRGL_FORMAT_R8G8B8A8_SRGB  | VIRGL_FORMAT_R8G8B8X8_SRGB => Some(false),
                 _ => None,
             }
         }

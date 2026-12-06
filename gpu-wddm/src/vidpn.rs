@@ -911,11 +911,12 @@ pub fn check_vidpn_present_path(num_scanouts: u8, path: &D3DKMDT_VIDPN_PRESENT_P
         D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_NOTSPECIFIED |
         D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_UNINITIALIZED => {},
         _ => {
-            error!("{}: invalid rotation: {:?}", function!(), path.ContentTransformation.Scaling);
+            error!("{}: invalid rotation: {:?}", function!(), path.ContentTransformation.Rotation);
             return Err(NtStatus(STATUS::GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED))
         },
     }
     match path.VidPnTargetColorBasis {
+        D3DKMDT_COLOR_BASIS::D3DKMDT_CB_SRGB |
         D3DKMDT_COLOR_BASIS::D3DKMDT_CB_SCRGB |
         D3DKMDT_COLOR_BASIS::D3DKMDT_CB_UNINITIALIZED => {},
         _ => {
@@ -943,6 +944,7 @@ pub fn check_vidpn_source_mode(source_mode: &D3DKMDT_VIDPN_SOURCE_MODE) -> Resul
     let graphics = unsafe { &source_mode.Format.Graphics };
 
     match graphics.ColorBasis {
+        D3DKMDT_COLOR_BASIS::D3DKMDT_CB_SRGB |
         D3DKMDT_COLOR_BASIS::D3DKMDT_CB_SCRGB |
         D3DKMDT_COLOR_BASIS::D3DKMDT_CB_UNINITIALIZED => {},
         _ => {
