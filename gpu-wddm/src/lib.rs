@@ -289,6 +289,9 @@ pub unsafe extern "C" fn driver_entry(
 
 unsafe extern "C" fn unload() {
     warn!("unloading VirtIO GPU driver");
+    // BOs still mapped into live processes must be released before the image
+    // (and the static queue holding them) goes away.
+    guest_backing::drain_on_unload();
     logger::deinit();
 }
 
@@ -319,6 +322,9 @@ unsafe extern "C" fn remove_device(adapter: HANDLE) -> NTSTATUS {
     }
 
     unsafe { drop(Box::from_raw(adapter as *mut Adapter)); }
+    // Adapter teardown retires every BO from this system thread; release the
+    // ones still mapped into long-lived processes now instead of at exit.
+    guest_backing::reap_exited_backings();
 
     STATUS::SUCCESS.to_u32()
 }

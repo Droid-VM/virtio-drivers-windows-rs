@@ -25,6 +25,22 @@ static DEFERRED: AtomicU32 = AtomicU32::new(0);
 static REAPED: AtomicU32 = AtomicU32::new(0);
 static DROP_UNMAP: AtomicU32 = AtomicU32::new(0);
 static CHUNK_FAIL: AtomicU32 = AtomicU32::new(0);
+static RETIRED_MAPPING: AtomicU32 = AtomicU32::new(0);
+static PLACEHOLDER_FAIL: AtomicU32 = AtomicU32::new(0);
+static UNLOAD_LEAKED: AtomicU32 = AtomicU32::new(0);
+
+/// KAPC_STATE is 0x30 bytes on 64-bit Windows; leave headroom.
+#[repr(C, align(16))]
+struct KapcState([u64; 8]);
+
+unsafe extern "C" {
+    fn KeStackAttachProcess(process: *mut core::ffi::c_void, state: *mut KapcState);
+    fn KeUnstackDetachProcess(state: *mut KapcState);
+    fn PsAcquireProcessExitSynchronization(process: *mut core::ffi::c_void) -> i32;
+    fn PsReleaseProcessExitSynchronization(process: *mut core::ffi::c_void);
+    fn ZwAllocateVirtualMemory(process: *mut core::ffi::c_void, base: *mut *mut core::ffi::c_void,
+        zero_bits: usize, size: *mut usize, allocation_type: u32, protect: u32) -> i32;
+}
 
 fn record_alloc_failure(stage: u32, size: u64) {
     bringup::record("GuestBackingFailStage", stage);
@@ -37,6 +53,7 @@ fn record_alloc_failure(stage: u32, size: u64) {
 struct DeferredBacking {
     allocation: Option<NonNull<u8>>,
     mdl: *mut MDL,
+    user_va: usize,
     process: usize,
 }
 unsafe impl Send for DeferredBacking {}
@@ -60,23 +77,89 @@ unsafe fn free_backing(allocation: Option<NonNull<u8>>, mdl: *mut MDL) {
     }
 }
 
-// Called by the PASSIVE_LEVEL control worker and before new allocations.
-// Never wait for a live process or issue GPU commands from this reaper.
-pub fn reap_exited_backings() {
-    loop {
-        let retired = {
-            let mut pending = DEFERRED_BACKINGS.lock();
-            pending.iter().position(|b| process_exited(b.process))
-                .map(|index| pending.swap_remove(index))
-        };
-        let Some(retired) = retired else { break; };
-        unsafe {
-            free_backing(retired.allocation, retired.mdl);
-            ObfDereferenceObject(retired.process as _);
-        }
-        bringup::count("GuestBackingReapedCount", &REAPED);
-        bringup::count("GuestBackingFreedCount", &FREED);
+/// Take a user mapping of backing pages out of a live process that is not
+/// the current one, so the pages can be freed now. Waiting for the process
+/// to exit leaks them for good when it never does (DWM, Explorer): every
+/// adapter removal retires their mapped BOs from a system thread, and the
+/// queue is a static that is gone once the miniport unloads. The VA range is
+/// refilled with demand-zero memory, the way dxgkrnl backs lost mappings with
+/// a dummy page, so a stale access reads zeros instead of faulting. Returns
+/// false when this cannot be done right now (raised IRQL, process exiting);
+/// the caller keeps the pages until the process has gone.
+unsafe fn retire_user_mapping(mdl: *mut MDL, user_va: usize, process: usize) -> bool {
+    if unsafe { KeGetCurrentIrql() } as u32 != PASSIVE_LEVEL { return false; }
+    if process_exited(process) { return true; }
+    // Holds off process exit (and address-space teardown) while attached.
+    if unsafe { PsAcquireProcessExitSynchronization(process as _) } < 0 { return false; }
+    let size = unsafe { (*mdl).ByteCount as usize + (*mdl).ByteOffset as usize };
+    let mut state = KapcState([0; 8]);
+    let status = unsafe {
+        KeStackAttachProcess(process as _, &mut state);
+        MmUnmapLockedPages(user_va as _, mdl);
+        let mut base = (user_va & !(PAGE_SIZE as usize - 1)) as *mut core::ffi::c_void;
+        let mut region = size;
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const PAGE_READWRITE: u32 = 0x04;
+        let status = ZwAllocateVirtualMemory(usize::MAX as _, &mut base, 0, &mut region,
+            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        KeUnstackDetachProcess(&mut state);
+        PsReleaseProcessExitSynchronization(process as _);
+        status
+    };
+    if status < 0 {
+        bringup::count("GuestBackingPlaceholderFailCount", &PLACEHOLDER_FAIL);
+        bringup::record("GuestBackingPlaceholderStatus", status as u32);
     }
+    bringup::count("GuestBackingRetiredMappingCount", &RETIRED_MAPPING);
+    true
+}
+
+// Called by the PASSIVE_LEVEL control worker, before new allocations and on
+// device removal. Never wait for a live process or issue GPU commands here.
+pub fn reap_exited_backings() {
+    // Attaching to a process needs PASSIVE_LEVEL, so work on a detached list
+    // and put back what cannot be retired yet.
+    let pending = core::mem::take(&mut *DEFERRED_BACKINGS.lock());
+    if pending.is_empty() { return; }
+    let mut keep = Vec::new();
+    for retired in pending {
+        if unsafe { retire_user_mapping(retired.mdl, retired.user_va, retired.process) } {
+            unsafe {
+                free_backing(retired.allocation, retired.mdl);
+                ObfDereferenceObject(retired.process as _);
+            }
+            bringup::count("GuestBackingReapedCount", &REAPED);
+            bringup::count("GuestBackingFreedCount", &FREED);
+        } else if keep.try_reserve(1).is_ok() {
+            keep.push(retired);
+        } else {
+            // Pool exhausted: keeping the pages mapped is the only safe choice.
+            bringup::count("GuestBackingRetainedMappedCount", &RETAINED_MAPPED);
+        }
+    }
+    if keep.is_empty() { return; }
+    let mut queue = DEFERRED_BACKINGS.lock();
+    if queue.try_reserve(keep.len()).is_ok() {
+        queue.append(&mut keep);
+    } else {
+        bringup::count("GuestBackingRetainedMappedCount", &RETAINED_MAPPED);
+    }
+}
+
+/// DxgkDdiUnload: the deferred queue is a static that does not survive the
+/// image, so nothing may be left in it. Processes that were exiting get a
+/// bounded wait; anything still mapped after that stays leaked (counted).
+pub fn drain_on_unload() {
+    for _ in 0..50 {
+        reap_exited_backings();
+        if DEFERRED_BACKINGS.lock().is_empty() { return; }
+        let mut interval = LARGE_INTEGER { QuadPart: -100 * 10_000 }; // 100 ms
+        unsafe { KeDelayExecutionThread(MODE::KernelMode.0 as _, 0, &mut interval); }
+    }
+    let left = core::mem::take(&mut *DEFERRED_BACKINGS.lock());
+    for _ in &left { bringup::count("GuestBackingUnloadLeakedCount", &UNLOAD_LEAKED); }
+    core::mem::forget(left);
 }
 
 pub struct GuestBacking {
@@ -275,12 +358,15 @@ impl Drop for GuestBacking {
                 mm_unmap_locked_pages(&self.mdl, ptr);
                 unsafe { ObfDereferenceObject(process as _); }
                 bringup::count("GuestBackingDropUnmapCount", &DROP_UNMAP);
+            } else if unsafe { retire_user_mapping(self.mdl.0, ptr.as_ptr() as usize, process) } {
+                unsafe { ObfDereferenceObject(process as _); }
             } else {
                 // Host access has already been retired by RESOURCE_UNREF (on
                 // unref error Allocation retains an Arc instead of dropping).
                 // Preserve the pages until the user VA can no longer exist.
                 let retired = DeferredBacking {
-                    allocation: self.allocation, mdl: self.mdl.0, process,
+                    allocation: self.allocation, mdl: self.mdl.0,
+                    user_va: ptr.as_ptr() as usize, process,
                 };
                 let queued = {
                     let mut pending = DEFERRED_BACKINGS.lock();
