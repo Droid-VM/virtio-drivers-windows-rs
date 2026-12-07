@@ -3035,21 +3035,24 @@ impl QueueHandler {
         }
         info!("{}: queue handler thread stopped", function!());
 
-        self.pci_transport.queue_unset(QUEUE_TRANSMIT);
-        self.pci_transport.queue_unset(QUEUE_CURSOR);
-        crate::bringup::record("TdrResetStage", 16);
-
-        /* Reset while the QueueHandler still owns the VirtQueue descriptor and
-         * ring memory. Wait for the device to acknowledge reset before that
-         * memory can be released. */
+        /* Reset the VirtIO device FIRST (VirtIO 1.1 §4.1.4.3.2) while the
+         * QueueHandler still owns the VirtQueue descriptor and ring memory so
+         * the host halts DMA and IRQs before queues are unset and freed. */
         let reset_status = virtio_drivers::transport::DeviceStatus::empty();
         crate::bringup::record("TdrResetStage", 17);
         self.pci_transport.set_status(reset_status);
         crate::bringup::record("TdrResetStage", 18);
-        while self.pci_transport.get_status() != reset_status {
+        for _ in 0..10_000_000u32 {
+            if self.pci_transport.get_status() == reset_status {
+                break;
+            }
             core::hint::spin_loop();
         }
         crate::bringup::record("TdrResetStage", 19);
+
+        self.pci_transport.queue_unset(QUEUE_TRANSMIT);
+        self.pci_transport.queue_unset(QUEUE_CURSOR);
+        crate::bringup::record("TdrResetStage", 16);
     }
 }
 
