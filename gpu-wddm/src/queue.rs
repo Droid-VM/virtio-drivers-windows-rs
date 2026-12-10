@@ -1719,6 +1719,29 @@ impl FenceSubmission {
     }
 }
 
+/// A BAR offset handed out by one specific virtio-gpu channel instance.
+///
+/// The offset allocator lives in [`GpuData`] and is re-created on every
+/// adapter (re)start --including the TDR `restart_from_timeout` path, which
+/// runs while WDDM allocations created before the reset are still alive and
+/// still carry their BAR mapping token.  An `offset_allocator::Allocation` is
+/// only a node index, so freeing a token that was handed out by a previous
+/// channel into the current allocator releases a node that was never
+/// allocated there (or was already freed) and trips the allocator's
+/// double-free check, which ends in `KeBugCheck(0xDEADDEAD)` through the
+/// driver panic handler.  Keep the owning generation next to the token and
+/// never free a token in an allocator that did not create it.
+#[derive(Clone, Copy, Debug)]
+pub struct BlobMapHandle {
+    pub alloc: offset_allocator::Allocation,
+    pub bar_offset: u64,
+    pub generation: u64,
+}
+
+/// Monotonic id assigned to each [`GpuData`] (i.e. each virtio-gpu channel
+/// instance).  See [`BlobMapHandle`].
+static CHANNEL_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 struct GpuData {
     guest_alloc_supported: bool,
     boot_pool: Option<crate::boot_pool::BootPool>,
@@ -1734,6 +1757,8 @@ struct GpuData {
     /// buffers during a reset.
     resetting: AtomicBool,
     reset_epoch: AtomicU64,
+    /// Identifies the allocator/queue instance; see [`BlobMapHandle`].
+    generation: u64,
 
     resource_id: SimpleIdAllocator,
     context_id: SimpleIdAllocator,
@@ -1773,6 +1798,7 @@ impl GpuData {
             shmem,
             resetting: AtomicBool::new(false),
             reset_epoch: AtomicU64::new(0),
+            generation: CHANNEL_GENERATION.fetch_add(1, Ordering::Relaxed),
             resource_id: SimpleIdAllocator::new(1),
             context_id: SimpleIdAllocator::new(1),
             offset_allocator: SpinMutex::new(offset_allocator::Allocator::with_max_allocs(shmem_pages, 1024 * 1024)),
@@ -2005,6 +2031,19 @@ pub struct GpuChannel {
 }
 
 impl GpuChannel {
+    /// Identity of the offset allocator behind this channel.  A
+    /// [`BlobMapHandle`] may only be released through a channel with the same
+    /// generation.
+    pub fn generation(&self) -> u64 {
+        self.data.generation
+    }
+
+    /// True once `begin_reset()` ran on this channel: the queues are closed and
+    /// the host resource/context tables were dropped by the device reset.
+    pub fn is_resetting(&self) -> bool {
+        self.data.is_resetting()
+    }
+
     fn ensure_running(&self) -> Result<(), NtStatus> {
         if self.data.is_resetting() {
             Err(NtStatus(STATUS::REINITIALIZATION_NEEDED))
@@ -2299,11 +2338,16 @@ impl GpuChannel {
         Ok(())
     }
 
-    pub fn resource_map_blob(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>, size: u64) -> Result<(offset_allocator::Allocation, u64, u32), NtStatus> {
+    pub fn resource_map_blob(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>, size: u64) -> Result<(BlobMapHandle, u64, u32), NtStatus> {
         let pages = (size / (PAGE_SIZE as u64)) as u32;
 
-        let offset = self.data.offset_allocator.lock().allocate(pages).ok_or(STATUS::NO_MEMORY)?;
-        let bar_offset = (offset.offset as u64) * (PAGE_SIZE as u64);
+        let alloc = self.data.offset_allocator.lock().allocate(pages).ok_or(STATUS::NO_MEMORY)?;
+        let bar_offset = (alloc.offset as u64) * (PAGE_SIZE as u64);
+        let handle = BlobMapHandle {
+            alloc,
+            bar_offset,
+            generation: self.data.generation,
+        };
 
         let cmd = commands::ResourceMapBlob {
             header: self.new_header(commands::Command::RESOURCE_MAP_BLOB, true, Some(ctx_id), None),
@@ -2312,19 +2356,43 @@ impl GpuChannel {
             offset: bar_offset,
         };
 
-        let map_info = self.control.request_blocking::<_, commands::RespMapInfo>(cmd)?;
-        map_virtio_error!(map_info.header.check_type(commands::Command::OK_MAP_INFO)).inspect_err(|_|
+        let map_info = match self.control.request_blocking::<_, commands::RespMapInfo>(cmd) {
+            Ok(map_info) => map_info,
+            Err(status) => {
+                // The host refused the mapping: the offset was never published
+                // outside this function, so it is still owned by the allocator
+                // that created it and can be returned there safely.
+                self.data.offset_allocator.lock().free(alloc);
+                return Err(status);
+            }
+        };
+        if let Err(status) = map_virtio_error!(map_info.header.check_type(commands::Command::OK_MAP_INFO)).inspect_err(|_|
             warn!("{}: failed to map blob {}", function!(), res_id.get())
-        )?;
+        ) {
+            self.data.offset_allocator.lock().free(alloc);
+            return Err(status);
+        }
 
         let mapping_offset = crate::boot_pool::mapping_offset(
             map_info.map_info, map_info._padding, bar_offset,
         );
-        Ok((offset, mapping_offset, map_info.map_info))
+        Ok((handle, mapping_offset, map_info.map_info))
     }
 
-    pub fn resource_unmap_blob(&self, id: NonZero<u32>, offset: offset_allocator::Allocation) -> Result<(), NtStatus> {
-        self.data.offset_allocator.lock().free(offset);
+    pub fn resource_unmap_blob(&self, id: NonZero<u32>, handle: BlobMapHandle) -> Result<(), NtStatus> {
+        // A handle from another generation belongs to an allocator that was
+        // destroyed by a TDR reset.  Dropping it is the only correct action:
+        // freeing it here would release a node this allocator never handed out
+        // (offset-allocator's `assert!(used)` -> panic -> 0xDEADDEAD).
+        if handle.generation != self.data.generation {
+            warn!(
+                "{}: dropping stale blob mapping for resource {} (generation {} != {})",
+                function!(), id.get(), handle.generation, self.data.generation
+            );
+            return Ok(());
+        }
+
+        self.data.offset_allocator.lock().free(handle.alloc);
 
         let cmd = commands::ResourceUnmapBlob {
             header: self.new_header(commands::Command::RESOURCE_UNMAP_BLOB, true, None, None),
