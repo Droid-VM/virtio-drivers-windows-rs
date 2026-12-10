@@ -47,7 +47,7 @@ use bitflags::*;
 use pin_init::*;
 use zerocopy::*;
 use smallvec::*;
-use spin::RwLock;
+use spin::{Mutex as SpinMutex, RwLock};
 use hashbrown::*;
 
 use tagged::*;
@@ -982,7 +982,10 @@ static LAST_GPU_MAX_FREQ_KHZ: AtomicU32 = AtomicU32::new(0);
 static LAST_GPU_BUSY_PCT: AtomicU32 = AtomicU32::new(0);
 static LAST_THERMAL_QPC: AtomicU64 = AtomicU64::new(0);
 static THERMAL_VALID: AtomicBool = AtomicBool::new(false);
-static THERMAL_WAKE_PTR: AtomicPtr<KeEvent> = AtomicPtr::new(null_mut());
+
+struct SendWakeEvent(Pin<Arc<KeEvent>>);
+unsafe impl Send for SendWakeEvent {}
+static THERMAL_WAKE: SpinMutex<Option<SendWakeEvent>> = SpinMutex::new(None);
 
 fn load_cached_thermal() -> HostThermalCaps {
     HostThermalCaps {
@@ -1037,9 +1040,9 @@ fn wake_thermal_worker_if_stale() {
     let (now, freq) = ke_query_performance_counter();
     let prev = LAST_THERMAL_QPC.load(Ordering::Relaxed);
     if !THERMAL_VALID.load(Ordering::Acquire) || (freq > 0 && now.saturating_sub(prev) >= freq) {
-        let wake = THERMAL_WAKE_PTR.load(Ordering::Acquire);
-        if !wake.is_null() {
-            unsafe { (*wake).set(); }
+        let wake = THERMAL_WAKE.lock().as_ref().map(|w| w.0.clone());
+        if let Some(ev) = wake {
+            ev.set();
         }
     }
 }
@@ -1059,28 +1062,40 @@ struct ThermalWorkerState {
     stop: AtomicBool,
 }
 unsafe impl Send for ThermalWorkerState {}
+unsafe impl Sync for ThermalWorkerState {}
+
+struct ThermalThreadArg {
+    state: Option<Arc<ThermalWorkerState>>,
+}
+unsafe impl Send for ThermalThreadArg {}
 
 struct ThermalWorker {
-    state: Box<ThermalWorkerState>,
+    state: Arc<ThermalWorkerState>,
     thread: Option<KeThread>,
+    thread_arg: *mut ThermalThreadArg,
     cb_reg: PVOID,
     cb_obj: wdk::wdm::PCALLBACK_OBJECT,
 }
+unsafe impl Send for ThermalWorker {}
 
 impl ThermalWorker {
     fn start(chan: GpuChannel, drm_size: u32) -> Option<Self> {
         let wake = Arc::pin_init(KeEvent::new(EventType::Synchronization, false)).ok()?;
-        let mut state = Box::new(ThermalWorkerState {
+        let state = Arc::new(ThermalWorkerState {
             chan,
             drm_size,
-            wake,
+            wake: wake.clone(),
             stop: AtomicBool::new(false),
         });
-        let wake_raw = (&*state.wake as *const KeEvent) as *mut KeEvent;
-        THERMAL_WAKE_PTR.store(wake_raw, Ordering::Release);
 
-        let state_ptr: *mut ThermalWorkerState = &mut *state;
-        fn worker_main(ctx: &mut ThermalWorkerState) {
+        let thread_arg = Box::into_raw(Box::new(ThermalThreadArg {
+            state: Some(Arc::clone(&state)),
+        }));
+
+        fn worker_main(arg: &mut ThermalThreadArg) {
+            let Some(ctx) = arg.state.take() else {
+                return;
+            };
             // Wait 2s after StartDevice before initial warm-up poll so Task Manager sees live temp immediately.
             let _ = ctx.wake.wait(NtTime::relative_ms(2000));
             if !ctx.stop.load(Ordering::Acquire) {
@@ -1094,7 +1109,17 @@ impl ThermalWorker {
                 let _ = poll_host_thermal_now(&ctx.chan, ctx.drm_size);
             }
         }
-        let thread = KeThread::spawn(worker_main, state_ptr).ok()?;
+
+        let thread = match KeThread::spawn(worker_main, thread_arg) {
+            Ok(t) => t,
+            Err(_) => {
+                unsafe { drop(Box::from_raw(thread_arg)); }
+                return None;
+            }
+        };
+
+        // Publish wake event only after worker thread spawn succeeds.
+        *THERMAL_WAKE.lock() = Some(SendWakeEvent(wake));
 
         // Register \Callback\DroidVmThermal for kernel thermal zone consumers
         let mut cb_obj: wdk::wdm::PCALLBACK_OBJECT = null_mut();
@@ -1117,12 +1142,13 @@ impl ThermalWorker {
         Some(Self {
             state,
             thread: Some(thread),
+            thread_arg,
             cb_reg,
             cb_obj,
         })
     }
 
-    fn stop(mut self) {
+    fn shutdown(&mut self) {
         if !self.cb_reg.is_null() {
             unsafe { wdk::wdm::ExUnregisterCallback(self.cb_reg); }
             self.cb_reg = null_mut();
@@ -1131,12 +1157,27 @@ impl ThermalWorker {
             unsafe { wdk::wdm::ObfDereferenceObject(self.cb_obj as PVOID); }
             self.cb_obj = null_mut();
         }
-        THERMAL_WAKE_PTR.store(null_mut(), Ordering::Release);
+        *THERMAL_WAKE.lock() = None;
         self.state.stop.store(true, Ordering::Release);
         self.state.wake.set();
         if let Some(t) = self.thread.take() {
-            let _ = t.join(NtTime::relative_ms(2000));
+            // Wait up to 6s (exceeds get_capset's 5s timeout). Even if join ever times out,
+            // `Arc<ThermalWorkerState>` stays alive in the thread until it exits (zero UAF).
+            if t.join(NtTime::relative_ms(6000)).is_ok() && !self.thread_arg.is_null() {
+                unsafe { drop(Box::from_raw(self.thread_arg)); }
+                self.thread_arg = null_mut();
+            }
         }
+    }
+
+    fn stop(mut self) {
+        self.shutdown();
+    }
+}
+
+impl Drop for ThermalWorker {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1885,7 +1926,7 @@ impl Adapter {
                 if query_info.OutputDataSize >= size_of::<DxgkAdapterPerfDataCaps>() as u32 && !query_info.pOutputData.is_null() {
                     unsafe { core::ptr::write_bytes(query_info.pOutputData as *mut u8, 0, query_info.OutputDataSize as usize); }
                     let out = DxgkAdapterPerfDataCaps {
-                        max_memory_bandwidth: 68_000_000_000,
+                        max_memory_bandwidth: 0,
                         max_pcie_bandwidth: 0,
                         max_fan_rpm: 0,
                         temperature_max: 1050,
@@ -1910,7 +1951,7 @@ impl Adapter {
                         gpu_architecture: [0u16; 32],
                     };
                     write_utf16_fixed(&mut out.bios_version, "DroidVM-Turnip");
-                    write_utf16_fixed(&mut out.gpu_architecture, "Adreno 750");
+                    write_utf16_fixed(&mut out.gpu_architecture, "VirtIO-GPU");
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             (&out as *const DxgkGpuVersion) as *const u8,
@@ -2349,6 +2390,9 @@ impl Adapter {
         crate::bringup::record("TdrResetStage", 1);
         info!("{}: beginning adapter reset", function!());
 
+        if let Some(tw) = self.thermal_worker.take() {
+            tw.stop();
+        }
         crate::bringup::record("TdrResetStage", 2);
         let timer_result = if let Some(flip_timer) = self.flip_timer.take() {
             flip_timer.stop()
