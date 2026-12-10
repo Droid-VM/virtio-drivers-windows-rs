@@ -11,6 +11,7 @@ use core::{
     marker::PhantomPinned,
     sync::{
         atomic::{
+            AtomicI32,
             AtomicU32,
             AtomicU64,
             AtomicPtr,
@@ -46,15 +47,20 @@ use bitflags::*;
 use pin_init::*;
 use zerocopy::*;
 use smallvec::*;
-use spin::RwLock;
+use spin::{Mutex as SpinMutex, RwLock};
 use hashbrown::*;
 
 use tagged::*;
 use wdk::{
     dxgkrnl::*,
     wdm::{
+        EventType,
         KeEvent,
+        KeThread,
         MdlOwned,
+        NtTime,
+        ke_get_current_irql,
+        ke_query_performance_counter,
         mm_map_locked_pages_specify_cache,
         mm_unmap_locked_pages,
     },
@@ -908,6 +914,279 @@ struct AdapterState {
 }
 
 const VIRTIO_GPU_ADAPTER_TAG: u64 = u64::from_ne_bytes(*b"VGPUADAP");
+const DROIDVM_THERMAL_MAGIC: u32 = 0x54454D50; // "TEMP"
+const ESCAPE_THERMAL_TAG: u64 = u64::from_ne_bytes(*b"VESCTHRM");
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HostThermalCaps {
+    magic: u32,
+    version: u32,
+    gpu_temp_mc: i32,
+    cpu_temp_mc: i32,
+    gpu_freq_khz: u32,
+    gpu_max_freq_khz: u32,
+    gpu_busy_pct: u32,
+    soc_temp_mc: i32,
+}
+
+#[repr(C)]
+struct EscapeThermal {
+    tag: u64,
+    data: HostThermalCaps,
+}
+
+#[repr(C, packed)]
+struct DxgkNodePerfDataWddm24 {
+    frequency: u64,
+    max_frequency: u64,
+    max_frequency_oc: u64,
+    voltage: u32,
+    voltage_max: u32,
+    voltage_max_oc: u32,
+}
+
+#[repr(C, packed)]
+struct DxgkAdapterPerfData {
+    memory_frequency: u64,
+    max_memory_frequency: u64,
+    max_memory_frequency_oc: u64,
+    memory_bandwidth: u64,
+    pcie_bandwidth: u64,
+    fan_rpm: u32,
+    power: u32,
+    temperature: u32,
+    power_state_override: u8,
+}
+
+#[repr(C, packed)]
+struct DxgkAdapterPerfDataCaps {
+    max_memory_bandwidth: u64,
+    max_pcie_bandwidth: u64,
+    max_fan_rpm: u32,
+    temperature_max: u32,
+    temperature_warning: u32,
+}
+
+#[repr(C)]
+struct DxgkGpuVersion {
+    bios_version: [u16; 32],
+    gpu_architecture: [u16; 32],
+}
+
+static LAST_GPU_TEMP_MC: AtomicI32 = AtomicI32::new(0);
+static LAST_CPU_TEMP_MC: AtomicI32 = AtomicI32::new(0);
+static LAST_SOC_TEMP_MC: AtomicI32 = AtomicI32::new(0);
+static LAST_GPU_FREQ_KHZ: AtomicU32 = AtomicU32::new(0);
+static LAST_GPU_MAX_FREQ_KHZ: AtomicU32 = AtomicU32::new(0);
+static LAST_GPU_BUSY_PCT: AtomicU32 = AtomicU32::new(0);
+static LAST_THERMAL_QPC: AtomicU64 = AtomicU64::new(0);
+static THERMAL_VALID: AtomicBool = AtomicBool::new(false);
+
+struct SendWakeEvent(Pin<Arc<KeEvent>>);
+unsafe impl Send for SendWakeEvent {}
+static THERMAL_WAKE: SpinMutex<Option<SendWakeEvent>> = SpinMutex::new(None);
+
+fn load_cached_thermal() -> HostThermalCaps {
+    HostThermalCaps {
+        magic: if THERMAL_VALID.load(Ordering::Acquire) { DROIDVM_THERMAL_MAGIC } else { 0 },
+        version: 1,
+        gpu_temp_mc: LAST_GPU_TEMP_MC.load(Ordering::Relaxed),
+        cpu_temp_mc: LAST_CPU_TEMP_MC.load(Ordering::Relaxed),
+        gpu_freq_khz: LAST_GPU_FREQ_KHZ.load(Ordering::Relaxed),
+        gpu_max_freq_khz: LAST_GPU_MAX_FREQ_KHZ.load(Ordering::Relaxed),
+        gpu_busy_pct: LAST_GPU_BUSY_PCT.load(Ordering::Relaxed),
+        soc_temp_mc: LAST_SOC_TEMP_MC.load(Ordering::Relaxed),
+    }
+}
+
+fn store_cached_thermal(caps: &HostThermalCaps, now_qpc: u64) {
+    LAST_GPU_TEMP_MC.store(caps.gpu_temp_mc, Ordering::Relaxed);
+    LAST_CPU_TEMP_MC.store(caps.cpu_temp_mc, Ordering::Relaxed);
+    LAST_SOC_TEMP_MC.store(caps.soc_temp_mc, Ordering::Relaxed);
+    LAST_GPU_FREQ_KHZ.store(caps.gpu_freq_khz, Ordering::Relaxed);
+    LAST_GPU_MAX_FREQ_KHZ.store(caps.gpu_max_freq_khz, Ordering::Relaxed);
+    LAST_GPU_BUSY_PCT.store(caps.gpu_busy_pct, Ordering::Relaxed);
+    LAST_THERMAL_QPC.store(now_qpc, Ordering::Relaxed);
+    THERMAL_VALID.store(true, Ordering::Release);
+}
+
+fn poll_host_thermal_now(chan: &GpuChannel, drm_size: u32) -> HostThermalCaps {
+    let (now, freq) = ke_query_performance_counter();
+    let prev = LAST_THERMAL_QPC.load(Ordering::Relaxed);
+    if THERMAL_VALID.load(Ordering::Acquire) && freq > 0 && now.saturating_sub(prev) < freq {
+        return load_cached_thermal();
+    }
+    if ke_get_current_irql() != 0 || drm_size < size_of::<HostThermalCaps>() as u32 {
+        return load_cached_thermal();
+    }
+    let req = CapsetInfo {
+        version: DROIDVM_THERMAL_MAGIC,
+        size: drm_size,
+    };
+    if let Ok(buf) = chan.get_capset(CapsetId::Drm, &req) {
+        if buf.len() >= size_of::<HostThermalCaps>() {
+            let parsed = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const HostThermalCaps) };
+            if parsed.magic == DROIDVM_THERMAL_MAGIC && parsed.version == 1 {
+                store_cached_thermal(&parsed, now);
+                return parsed;
+            }
+        }
+    }
+    load_cached_thermal()
+}
+
+fn wake_thermal_worker_if_stale() {
+    let (now, freq) = ke_query_performance_counter();
+    let prev = LAST_THERMAL_QPC.load(Ordering::Relaxed);
+    if !THERMAL_VALID.load(Ordering::Acquire) || (freq > 0 && now.saturating_sub(prev) >= freq) {
+        let wake = THERMAL_WAKE.lock().as_ref().map(|w| w.0.clone());
+        if let Some(ev) = wake {
+            ev.set();
+        }
+    }
+}
+
+unsafe extern "C" fn thermal_kernel_callback(_ctx: PVOID, arg1: PVOID, _arg2: PVOID) {
+    if !arg1.is_null() {
+        let out = load_cached_thermal();
+        unsafe { core::ptr::write_unaligned(arg1 as *mut HostThermalCaps, out); }
+    }
+    wake_thermal_worker_if_stale();
+}
+
+struct ThermalWorkerState {
+    chan: GpuChannel,
+    drm_size: u32,
+    wake: Pin<Arc<KeEvent>>,
+    stop: AtomicBool,
+}
+unsafe impl Send for ThermalWorkerState {}
+unsafe impl Sync for ThermalWorkerState {}
+
+struct ThermalThreadArg {
+    state: Option<Arc<ThermalWorkerState>>,
+}
+unsafe impl Send for ThermalThreadArg {}
+
+struct ThermalWorker {
+    state: Arc<ThermalWorkerState>,
+    thread: Option<KeThread>,
+    thread_arg: *mut ThermalThreadArg,
+    cb_reg: PVOID,
+    cb_obj: wdk::wdm::PCALLBACK_OBJECT,
+}
+unsafe impl Send for ThermalWorker {}
+
+impl ThermalWorker {
+    fn start(chan: GpuChannel, drm_size: u32) -> Option<Self> {
+        let wake = Arc::pin_init(KeEvent::new(EventType::Synchronization, false)).ok()?;
+        let state = Arc::new(ThermalWorkerState {
+            chan,
+            drm_size,
+            wake: wake.clone(),
+            stop: AtomicBool::new(false),
+        });
+
+        let thread_arg = Box::into_raw(Box::new(ThermalThreadArg {
+            state: Some(Arc::clone(&state)),
+        }));
+
+        fn worker_main(arg: &mut ThermalThreadArg) {
+            let Some(ctx) = arg.state.take() else {
+                return;
+            };
+            // Wait 2s after StartDevice before initial warm-up poll so Task Manager sees live temp immediately.
+            let _ = ctx.wake.wait(NtTime::relative_ms(2000));
+            if !ctx.stop.load(Ordering::Acquire) {
+                let _ = poll_host_thermal_now(&ctx.chan, ctx.drm_size);
+            }
+            while !ctx.stop.load(Ordering::Acquire) {
+                let _ = ctx.wake.wait(NtTime::infinite());
+                if ctx.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = poll_host_thermal_now(&ctx.chan, ctx.drm_size);
+            }
+        }
+
+        let thread = match KeThread::spawn(worker_main, thread_arg) {
+            Ok(t) => t,
+            Err(_) => {
+                unsafe { drop(Box::from_raw(thread_arg)); }
+                return None;
+            }
+        };
+
+        // Publish wake event only after worker thread spawn succeeds.
+        *THERMAL_WAKE.lock() = Some(SendWakeEvent(wake));
+
+        // Register \Callback\DroidVmThermal for kernel thermal zone consumers
+        let mut cb_obj: wdk::wdm::PCALLBACK_OBJECT = null_mut();
+        let mut cb_reg: PVOID = null_mut();
+        let mut name_buf: Vec<u16> = "\\Callback\\DroidVmThermal".encode_utf16().collect();
+        let mut ustr = wdk::wdm::UNICODE_STRING {
+            Length: (name_buf.len() * 2) as u16,
+            MaximumLength: (name_buf.len() * 2) as u16,
+            Buffer: name_buf.as_mut_ptr(),
+        };
+        let mut oa: wdk::wdm::OBJECT_ATTRIBUTES = unsafe { zeroed() };
+        oa.Length = size_of::<wdk::wdm::OBJECT_ATTRIBUTES>() as u32;
+        oa.ObjectName = &mut ustr;
+        oa.Attributes = wdk::wdm::OBJ_CASE_INSENSITIVE | wdk::wdm::OBJ_PERMANENT;
+        let st = unsafe { wdk::wdm::ExCreateCallback(&mut cb_obj, &mut oa, 1, 1) };
+        if (st as i32) >= 0 && !cb_obj.is_null() {
+            cb_reg = unsafe { wdk::wdm::ExRegisterCallback(cb_obj, Some(thermal_kernel_callback), null_mut()) };
+        }
+
+        Some(Self {
+            state,
+            thread: Some(thread),
+            thread_arg,
+            cb_reg,
+            cb_obj,
+        })
+    }
+
+    fn shutdown(&mut self) {
+        if !self.cb_reg.is_null() {
+            unsafe { wdk::wdm::ExUnregisterCallback(self.cb_reg); }
+            self.cb_reg = null_mut();
+        }
+        if !self.cb_obj.is_null() {
+            unsafe { wdk::wdm::ObfDereferenceObject(self.cb_obj as PVOID); }
+            self.cb_obj = null_mut();
+        }
+        *THERMAL_WAKE.lock() = None;
+        self.state.stop.store(true, Ordering::Release);
+        self.state.wake.set();
+        if let Some(t) = self.thread.take() {
+            // Wait up to 6s (exceeds get_capset's 5s timeout). Even if join ever times out,
+            // `Arc<ThermalWorkerState>` stays alive in the thread until it exits (zero UAF).
+            if t.join(NtTime::relative_ms(6000)).is_ok() && !self.thread_arg.is_null() {
+                unsafe { drop(Box::from_raw(self.thread_arg)); }
+                self.thread_arg = null_mut();
+            }
+        }
+    }
+
+    fn stop(mut self) {
+        self.shutdown();
+    }
+}
+
+impl Drop for ThermalWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
+    dst.fill(0);
+    for (slot, ch) in dst.iter_mut().take(N.saturating_sub(1)).zip(s.encode_utf16()) {
+        *slot = ch;
+    }
+}
 
 #[repr(C)]
 #[derive(Tagged)]
@@ -918,6 +1197,7 @@ pub struct Adapter {
     device: NonNull<UnsafeCell<DEVICE_OBJECT>>,
     state: InitOption<AdapterState>,
     flip_timer: Option<FlipTimer>,
+    thermal_worker: Option<ThermalWorker>,
     /// Callback data needed to rebuild the transport after a TDR reset.
     start_info: Option<DXGK_START_INFO>,
     start_interface: Option<DXGKRNL_INTERFACE>,
@@ -1032,6 +1312,7 @@ impl Adapter {
             device: device,
             state <- InitOption::none(),
             flip_timer: None,
+            thermal_worker: None,
             start_info: None,
             start_interface: None,
         }? NtStatus)
@@ -1334,6 +1615,11 @@ impl Adapter {
 
         self.flip_timer = Some(flip_timer);
 
+        let drm_size = state.capset_info[CapsetId::Drm as usize].0.size;
+        if drm_size >= size_of::<HostThermalCaps>() as u32 {
+            self.thermal_worker = ThermalWorker::start(state.queue_handler.chan.clone(), drm_size);
+        }
+
         if is_vga {
             state.system_display_info = Some(state.queue_handler.dxgk_interface().acquire_post_display_ownership()?);
         }
@@ -1349,6 +1635,19 @@ impl Adapter {
 
     pub fn query_info(&self, query_info: &DXGKARG_QUERYADAPTERINFO) -> Result<(), NtStatus> {
         trace!("{}: {:?}", function!(), query_info.Type);
+        // DXGKQAITYPE_WDDMDEVICECAPS (29) may be queried after AddDevice and before StartDevice.
+        if query_info.Type == DXGK_QUERYADAPTERINFOTYPE(29) {
+            if !query_info.pOutputData.is_null() && query_info.OutputDataSize >= size_of::<DXGK_WDDMVERSION>() as u32 {
+                let ver = if crate::WDDM24_ENABLED.load(Ordering::Relaxed) {
+                    DXGK_WDDMVERSION::DXGKDDI_WDDMv2_4
+                } else {
+                    DXGK_WDDMVERSION::DXGKDDI_WDDMv2
+                };
+                unsafe { core::ptr::write_unaligned(query_info.pOutputData as *mut DXGK_WDDMVERSION, ver); }
+                return Ok(());
+            }
+            return Err(NtStatus(STATUS::BUFFER_TOO_SMALL));
+        }
         let state = check_state!(self)?;
 
         match query_info.Type {
@@ -1367,13 +1666,19 @@ impl Adapter {
                 Ok(())
             },
             DXGK_QUERYADAPTERINFOTYPE::DXGKQAITYPE_DRIVERCAPS => {
-                let driver_caps: &mut DXGK_DRIVERCAPS = check_buffer_size!(query_info.pOutputData, query_info.OutputDataSize, DXGK_DRIVERCAPS)?;
-
-                unsafe { *driver_caps = zeroed(); }
+                if query_info.pOutputData.is_null() || query_info.OutputDataSize < 0x240 {
+                    return Err(NtStatus(STATUS::BUFFER_TOO_SMALL));
+                }
+                let mut driver_caps_val: DXGK_DRIVERCAPS = unsafe { zeroed() };
+                let driver_caps = &mut driver_caps_val;
 
                 // TODO: choose v2/v1.3 dynamically based on the OS version
                 // Or maybe add a feature flag to build either WDDM1 or WDDM2 driver
-                driver_caps.WDDMVersion = DXGK_WDDMVERSION::DXGKDDI_WDDMv2;
+                driver_caps.WDDMVersion = if crate::WDDM24_ENABLED.load(Ordering::Relaxed) {
+                    DXGK_WDDMVERSION::DXGKDDI_WDDMv2_4
+                } else {
+                    DXGK_WDDMVERSION::DXGKDDI_WDDMv2
+                };
                 //driver_caps.WDDMVersion = DXGK_WDDMVERSION::DXGKDDI_WDDMv2_3;
                 //driver_caps.WDDMVersion = DXGK_WDDMVERSION::DXGKDDI_WDDMv1_3;
                 driver_caps.HighestAcceptableAddress.QuadPart = -1i64;
@@ -1425,6 +1730,15 @@ impl Adapter {
                 driver_caps.PointerCaps.set_Monochrome(true);
                 driver_caps.PointerCaps.set_Color(true);
                 driver_caps.PointerCaps.set_MaskedColor(true);
+
+                let copy_len = (query_info.OutputDataSize as usize).min(size_of::<DXGK_DRIVERCAPS>());
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (&driver_caps_val as *const DXGK_DRIVERCAPS) as *const u8,
+                        query_info.pOutputData as *mut u8,
+                        copy_len,
+                    );
+                }
 
                 Ok(())
             },
@@ -1547,13 +1861,105 @@ impl Adapter {
                 Ok(())
             },
 
-            //DXGKQAITYPE_NODEPERFDATA
-            DXGK_QUERYADAPTERINFOTYPE(24) => {
+            // DXGKQAITYPE_QUERYCOLORIMETRYOVERRIDES (19, WDDM 2.2+): zero buffer = no overrides, MUST return STATUS_SUCCESS
+            DXGK_QUERYADAPTERINFOTYPE(19) => {
+                if !query_info.pOutputData.is_null() && query_info.OutputDataSize > 0 {
+                    unsafe { core::ptr::write_bytes(query_info.pOutputData as *mut u8, 0, query_info.OutputDataSize as usize); }
+                }
                 Ok(())
             },
 
-            //DXGKQAITYPE_ADAPTERPERFDATA
+            // DXGKQAITYPE_NODEPERFDATA (WDDM 2.4) - lock-free + alignment-safe byte copy
+            DXGK_QUERYADAPTERINFOTYPE(24) => {
+                wake_thermal_worker_if_stale();
+                let t = load_cached_thermal();
+                if query_info.OutputDataSize >= size_of::<DxgkNodePerfDataWddm24>() as u32 && !query_info.pOutputData.is_null() {
+                    let out = DxgkNodePerfDataWddm24 {
+                        frequency: (t.gpu_freq_khz as u64) * 1000,
+                        max_frequency: (t.gpu_max_freq_khz as u64) * 1000,
+                        max_frequency_oc: (t.gpu_max_freq_khz as u64) * 1000,
+                        voltage: 0,
+                        voltage_max: 0,
+                        voltage_max_oc: 0,
+                    };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (&out as *const DxgkNodePerfDataWddm24) as *const u8,
+                            query_info.pOutputData as *mut u8,
+                            size_of::<DxgkNodePerfDataWddm24>(),
+                        );
+                    }
+                }
+                Ok(())
+            },
+
+            // DXGKQAITYPE_ADAPTERPERFDATA (WDDM 2.4 - Task Manager GPU Temperature) - lock-free + packed (53B)
             DXGK_QUERYADAPTERINFOTYPE(25) => {
+                wake_thermal_worker_if_stale();
+                let t = load_cached_thermal();
+                if query_info.OutputDataSize >= size_of::<DxgkAdapterPerfData>() as u32 && !query_info.pOutputData.is_null() {
+                    unsafe { core::ptr::write_bytes(query_info.pOutputData as *mut u8, 0, query_info.OutputDataSize as usize); }
+                    let out = DxgkAdapterPerfData {
+                        memory_frequency: (t.gpu_freq_khz as u64) * 1000,
+                        max_memory_frequency: (t.gpu_max_freq_khz as u64) * 1000,
+                        max_memory_frequency_oc: (t.gpu_max_freq_khz as u64) * 1000,
+                        memory_bandwidth: 0,
+                        pcie_bandwidth: 0,
+                        fan_rpm: 0,
+                        power: 0,
+                        temperature: if t.gpu_temp_mc > 0 { (t.gpu_temp_mc / 100) as u32 } else { 0 },
+                        power_state_override: 0,
+                    };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (&out as *const DxgkAdapterPerfData) as *const u8,
+                            query_info.pOutputData as *mut u8,
+                            size_of::<DxgkAdapterPerfData>(),
+                        );
+                    }
+                }
+                Ok(())
+            },
+
+            // DXGKQAITYPE_ADAPTERPERFDATA_CAPS (WDDM 2.4) - packed (28B exact match to Windows d3dkmdt.h!)
+            DXGK_QUERYADAPTERINFOTYPE(26) => {
+                if query_info.OutputDataSize >= size_of::<DxgkAdapterPerfDataCaps>() as u32 && !query_info.pOutputData.is_null() {
+                    unsafe { core::ptr::write_bytes(query_info.pOutputData as *mut u8, 0, query_info.OutputDataSize as usize); }
+                    let out = DxgkAdapterPerfDataCaps {
+                        max_memory_bandwidth: 0,
+                        max_pcie_bandwidth: 0,
+                        max_fan_rpm: 0,
+                        temperature_max: 1050,
+                        temperature_warning: 850,
+                    };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (&out as *const DxgkAdapterPerfDataCaps) as *const u8,
+                            query_info.pOutputData as *mut u8,
+                            size_of::<DxgkAdapterPerfDataCaps>(),
+                        );
+                    }
+                }
+                Ok(())
+            },
+
+            // DXGKQAITYPE_GPUVERSION (WDDM 2.4) - alignment-safe
+            DXGK_QUERYADAPTERINFOTYPE(27) => {
+                if query_info.OutputDataSize >= size_of::<DxgkGpuVersion>() as u32 && !query_info.pOutputData.is_null() {
+                    let mut out = DxgkGpuVersion {
+                        bios_version: [0u16; 32],
+                        gpu_architecture: [0u16; 32],
+                    };
+                    write_utf16_fixed(&mut out.bios_version, "DroidVM-Turnip");
+                    write_utf16_fixed(&mut out.gpu_architecture, "VirtIO-GPU");
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            (&out as *const DxgkGpuVersion) as *const u8,
+                            query_info.pOutputData as *mut u8,
+                            size_of::<DxgkGpuVersion>(),
+                        );
+                    }
+                }
                 Ok(())
             },
             DXGK_QUERYADAPTERINFOTYPE::DXGKQAITYPE_GPUMMUCAPS => {
@@ -1602,6 +2008,12 @@ impl Adapter {
         let escape_tag = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, u64)?;
 
         match *escape_tag {
+            ESCAPE_THERMAL_TAG => {
+                let req = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, EscapeThermal)?;
+                let drm_size = state.capset_info[CapsetId::Drm as usize].0.size;
+                req.data = poll_host_thermal_now(&state.queue_handler.chan, drm_size);
+                Ok(())
+            },
             ESCAPE_GUEST_ALLOC_CAPS_TAG => {
                 let caps = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, GuestAllocCaps)?;
                 caps.supported = state.negotiated_features.contains(Features::CREATE_GUEST_HANDLE) as u32;
@@ -1957,6 +2369,9 @@ impl Adapter {
     pub fn stop(&mut self) -> Result<(), NtStatus> {
         trace!("{}", function!());
 
+        if let Some(tw) = self.thermal_worker.take() {
+            tw.stop();
+        }
         let result = if let Some(flip_timer) = self.flip_timer.take() {
             flip_timer.stop()
         } else {
@@ -1975,6 +2390,9 @@ impl Adapter {
         crate::bringup::record("TdrResetStage", 1);
         info!("{}: beginning adapter reset", function!());
 
+        if let Some(tw) = self.thermal_worker.take() {
+            tw.stop();
+        }
         crate::bringup::record("TdrResetStage", 2);
         let timer_result = if let Some(flip_timer) = self.flip_timer.take() {
             flip_timer.stop()
@@ -3256,6 +3674,42 @@ impl Adapter {
         Ok(())
     }
 
+    pub fn set_timings_from_vidpn(&mut self, arg: &mut DXGKARG_SETTIMINGSFROMVIDPN) -> Result<(), NtStatus> {
+        trace!("{}", function!());
+        let state = check_state_mut!(self)?;
+        if !arg.pResultsFlags.is_null() {
+            unsafe { core::ptr::write_bytes(arg.pResultsFlags as *mut u8, 0, size_of::<DXGK_SET_TIMING_RESULTS>()); }
+        }
+        if arg.hFunctionalVidPn.is_null() {
+            return Ok(());
+        }
+        let vidpn = state.queue_handler.dxgk_interface().query_vidpn_interface(arg.hFunctionalVidPn)?;
+        let topology = vidpn.get_topology()?;
+        for s in 0..state.source_target_map.len() {
+            state.source_target_map[s].clear();
+        }
+        let mut path_iter = VidPnPathInfoIter::new(&topology)?;
+        while let Some(path) = path_iter.try_next()? {
+            let src = path.VidPnSourceId as usize;
+            let tgt = path.VidPnTargetId as usize;
+            if src >= state.source_target_map.len() || tgt >= state.outputs.len() {
+                continue;
+            }
+            if let Ok(source_mode_set) = vidpn.acquire_source_mode_set_autorelease(path.VidPnSourceId) {
+                if let Ok(Some(pinned)) = source_mode_set.acquire_pinned_mode_info_autorelease() {
+                    let (w, h) = unsafe { (pinned.Format.Graphics.PrimSurfSize.cx, pinned.Format.Graphics.PrimSurfSize.cy) };
+                    if let Some(output) = state.outputs[tgt].as_mut() {
+                        if let Some(pos) = output.modes.iter().position(|m| m.width == w && m.height == h) {
+                            output.current_mode = Some(pos);
+                        }
+                    }
+                }
+            }
+            state.source_target_map[src].push(path.VidPnTargetId);
+        }
+        Ok(())
+    }
+
     pub fn enum_cofunc_modality(&self, enum_cofunc_modality: &DXGKARG_ENUMVIDPNCOFUNCMODALITY) -> Result<(), NtStatus> {
         trace!("{}", function!());
         let state = check_state!(self)?;
@@ -3343,11 +3797,11 @@ impl Adapter {
                             D3DKMDT_MODE_PREFERENCE::D3DKMDT_MP_NOTPREFERRED
                         };
 
-                        mode_info.Preference = preference;
-
-                        //unsafe {
-                        //    mode_info.__bindgen_anon_1.__bindgen_anon_1.set_Preference(preference);
-                        //}
+                        unsafe {
+                            // WDDM 2.2+: WireFormatAndPreference = Preference (bits 0..1) | Rgb (bits 2..7, 0x02 = 8 bpc)
+                            mode_info.__bindgen_anon_1.WireFormatAndPreference.Value =
+                                ((preference.0 as u32) & 0x3) | (0x02 << 2);
+                        }
 
                         target_mode_set.add_mode_autorelease(mode_info)?;
                     }
