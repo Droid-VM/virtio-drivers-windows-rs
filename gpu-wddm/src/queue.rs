@@ -3035,21 +3035,30 @@ impl QueueHandler {
         }
         info!("{}: queue handler thread stopped", function!());
 
-        self.pci_transport.queue_unset(QUEUE_TRANSMIT);
-        self.pci_transport.queue_unset(QUEUE_CURSOR);
-        crate::bringup::record("TdrResetStage", 16);
-
-        /* Reset while the QueueHandler still owns the VirtQueue descriptor and
-         * ring memory. Wait for the device to acknowledge reset before that
-         * memory can be released. */
+        /* Reset the VirtIO device FIRST (VirtIO 1.1 §4.1.4.3.2) while the
+         * QueueHandler still owns the VirtQueue descriptor and ring memory so
+         * the host halts DMA and IRQs before queues are unset and freed. */
         let reset_status = virtio_drivers::transport::DeviceStatus::empty();
         crate::bringup::record("TdrResetStage", 17);
         self.pci_transport.set_status(reset_status);
         crate::bringup::record("TdrResetStage", 18);
+        let (start, freq) = ke_query_performance_counter();
+        let deadline = start.saturating_add(freq.saturating_mul(2));
+        let mut iters = 0u32;
         while self.pci_transport.get_status() != reset_status {
+            iters = iters.saturating_add(1);
+            let (now, _) = ke_query_performance_counter();
+            if (freq > 0 && now >= deadline) || iters >= 10_000_000 {
+                warn!("{}: virtio device reset ack timed out after 2s", function!());
+                break;
+            }
             core::hint::spin_loop();
         }
         crate::bringup::record("TdrResetStage", 19);
+
+        self.pci_transport.queue_unset(QUEUE_TRANSMIT);
+        self.pci_transport.queue_unset(QUEUE_CURSOR);
+        crate::bringup::record("TdrResetStage", 16);
     }
 }
 
