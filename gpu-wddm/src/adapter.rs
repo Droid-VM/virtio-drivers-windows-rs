@@ -1972,6 +1972,10 @@ impl Adapter {
             );
         }
         self.interrupts_enabled.store(false, Ordering::SeqCst);
+        // DxgkCbSynchronizeExecution only synchronizes with the DIRQL ISR, not an
+        // in-flight handle_dpc() already executing on another core. Drain all queued
+        // and running DPCs before tearing down `self.state`.
+        unsafe { wdk::wdm::KeFlushQueuedDpcs(); }
     }
 
     pub fn stop(&mut self) -> Result<(), NtStatus> {

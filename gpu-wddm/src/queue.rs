@@ -3042,8 +3042,14 @@ impl QueueHandler {
         crate::bringup::record("TdrResetStage", 17);
         self.pci_transport.set_status(reset_status);
         crate::bringup::record("TdrResetStage", 18);
-        for _ in 0..10_000_000u32 {
-            if self.pci_transport.get_status() == reset_status {
+        let (start, freq) = ke_query_performance_counter();
+        let deadline = start.saturating_add(freq.saturating_mul(2));
+        let mut iters = 0u32;
+        while self.pci_transport.get_status() != reset_status {
+            iters = iters.saturating_add(1);
+            let (now, _) = ke_query_performance_counter();
+            if (freq > 0 && now >= deadline) || iters >= 10_000_000 {
+                warn!("{}: virtio device reset ack timed out after 2s", function!());
                 break;
             }
             core::hint::spin_loop();
