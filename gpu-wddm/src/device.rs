@@ -212,6 +212,17 @@ impl Device {
         self.chan.dxgk_interface()
     }
 
+    /// True once the channel behind this device was stopped by a TDR reset.
+    /// The host-side context/resource ids are gone with it.
+    pub fn is_resetting(&self) -> bool {
+        self.chan.is_resetting()
+    }
+
+    /// Generation of the channel behind this device (see `BlobMapHandle`).
+    pub fn generation(&self) -> u64 {
+        self.chan.generation()
+    }
+
     pub fn init_context(&self, supported_capsets: CapsetMask, params: &ContextInit) -> Result<(), NtStatus> {
         if !supported_capsets.contains(params.capset_id.into()) {
             error!("unsupported capset: {:?}", { params.capset_id });
@@ -1220,13 +1231,13 @@ impl Device {
         self.chan.resource_create_blob(ctx_id, res_id, blob_id, mem, flags, size, entries)
     }
 
-    pub fn context_map_blob(&self, res_id: NonZero<u32>, size: u64) -> Result<(offset_allocator::Allocation, u64, u32), NtStatus> {
+    pub fn context_map_blob(&self, res_id: NonZero<u32>, size: u64) -> Result<(crate::queue::BlobMapHandle, u64, u32), NtStatus> {
         let ctx_id = self.context_internal(false).ok_or(STATUS::REINITIALIZATION_NEEDED)?.0;
         self.chan.resource_map_blob(ctx_id, res_id, size)
     }
 
-    pub fn context_unmap_blob(&self, res_id: NonZero<u32>, offset: offset_allocator::Allocation) -> Result<(), NtStatus> {
-        self.chan.resource_unmap_blob(res_id, offset)
+    pub fn context_unmap_blob(&self, res_id: NonZero<u32>, handle: crate::queue::BlobMapHandle) -> Result<(), NtStatus> {
+        self.chan.resource_unmap_blob(res_id, handle)
     }
 }
 
