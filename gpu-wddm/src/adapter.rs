@@ -2578,6 +2578,13 @@ impl Adapter {
                             if *id == alloc_blob.id && *mem == { alloc_blob.mem } && *flags == { alloc_blob.flags } && *size == alloc_blob.size => {},
                         _ => return Err(NtStatus(STATUS::INVALID_PARAMETER)),
                     }
+                    if existing.generation() != chan.generation() {
+                        error!(
+                            "{}: cannot reuse pre-TDR allocation (generation {} != {})",
+                            function!(), existing.generation(), chan.generation()
+                        );
+                        return Err(NtStatus(STATUS::REINITIALIZATION_NEEDED));
+                    }
                     crate::bringup::record("ReuseBlobSource", source);
                     existing
                 } else {
@@ -2723,6 +2730,10 @@ impl Adapter {
             },
         }?;
 
+        // Remember which channel generation produced this host resource; the
+        // destroy path uses it to decide whether the host still knows the id.
+        allocation.set_generation(chan.generation());
+
         if alloc_priv.tag() == ALLOCATE_3D_TAG
             && alloc_info.PrivateDriverDataSize as usize == size_of::<crate::allocation::StandardAllocationData>()
         {
@@ -2785,6 +2796,9 @@ impl Adapter {
     }
 
     pub fn destroy_allocation_inner(chan: &GpuChannel, alloc: &Allocation) {
+        static STALE_ALLOCATIONS: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+
         // The sysmem wrapper never creates a host resource to unmap or unref.
         if matches!(alloc.resource(), VirtioResource::Sysmem { .. }) {
             return;
@@ -2796,29 +2810,54 @@ impl Adapter {
 
         //warn!("Destroying allocation: {:?}", alloc);
 
-        if alloc.is_mapped() {
-            debug!("{}: unmapping blob: {:?}", function!(), alloc);
-            let offset = match alloc.resource() {
-               VirtioResource::Sysmem { .. } => return,
-               VirtioResource::_3D {..} => {
-                   unreachable!()
-               },
-               VirtioResource::Blob {map, ..} => {
-                   map.read().unwrap()
-               },
-            };
+        // A TDR reset replaced the channel (and its host resource table) after
+        // this allocation was created. Its resource id, BAR mapping and context
+        // attachment all belong to that dead generation; the new channel's id
+        // space starts over at 1, so unref/unmap with a stale id can act on a
+        // live resource and, worse, blocks on a queue that will never answer.
+        // Drop the local bookkeeping and nothing else.
+        if alloc.generation() != chan.generation() || chan.is_resetting() {
+            crate::bringup::count("StaleAllocationDestroyed", &STALE_ALLOCATIONS);
+            if let VirtioResource::Blob { map, .. } = alloc.resource() {
+                // The token is Copy: dropping the Option drops the mapping
+                // record, not the allocator node (which stays in the dead
+                // channel's allocator).
+                let _ = map.write().take();
+            }
+            alloc.set_mapped(false);
+            debug!(
+                "{}: dropping allocation {} without host teardown (generation {} != {})",
+                function!(), id, alloc.generation(), chan.generation()
+            );
+            return;
+        }
 
-            /*if let Some((offset, size)) = alloc.mapped_range() {
-                let (shmem_start, _) = chan.get_shmem_slice();
-                let phys =  shmem_start + offset;
-                let mdl = MdlOwned::from_physical_range(phys, size)?;
-                //debug!("{}: Unmapped {:X} (offset {:X}) from address {:?}: {:?}", function!(), { blob_map.handle }, offset, ptr, alloc);
-                mm_unmap_locked_pages(&mdl, ptr);
-            }*/
-
-            let _ = chan.resource_unmap_blob(id, offset.0).inspect_err(|e|
+        // Take the BAR mapping out of the allocation unconditionally.  The old
+        // code called `chan.resource_unmap_blob()` but left the token (and the
+        // mapped flag) in place, so any later unmap of the same allocation
+        // freed the same offset-allocator node twice.  The token is also
+        // tagged with the channel generation that produced it: after a TDR
+        // reset `chan` is a brand new channel with a brand new allocator, and
+        // handing it a pre-reset token made it free a node it never allocated
+        // -> `assert!(used)` in offset-allocator -> panic -> 0xDEADDEAD.
+        let blob_map = match alloc.resource() {
+            VirtioResource::Sysmem { .. } => None,
+            VirtioResource::_3D { .. } => None,
+            VirtioResource::Blob { map, .. } => map.write().take(),
+        };
+        if let Some((handle, _)) = blob_map {
+            if alloc.is_mapped() {
+                debug!("{}: unmapping blob: {:?}", function!(), alloc);
+            }
+            alloc.set_mapped(false);
+            let _ = chan.resource_unmap_blob(id, handle).inspect_err(|e|
                 error!("failed to unmap blob resource {}: {:?}", id, e)
             );
+        } else if alloc.is_mapped() {
+            // Flag set but no token: only possible after a failed/partial map
+            // of an older driver.  Clear it instead of panicking later.
+            warn!("{}: allocation marked mapped without a BAR token: {:?}", function!(), alloc);
+            alloc.set_mapped(false);
         }
 
         let result = if let Some(backing) = alloc.guest_backing_owner() {
