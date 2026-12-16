@@ -158,7 +158,7 @@ const BUILD_STAMP_TAG: &str = "TAG build 1.0.0.26: signed64 timeval tag OUTPUT->
 /// inside it, so a VMM that announces more (`--pre-alloc media-host-mb=96`) is
 /// accepted without a driver change.  The pool *size* itself is the VMM's: the
 /// driver maps exactly the `_CRS` range and cannot enlarge it (E173).
-const POOL_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const POOL_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// E173 diagnostic: the pool size below which the 20-buffer ask no longer fits a
 /// 1920x1152 NV12 frame.  Logged once at prepare time; the actual ask is derived
