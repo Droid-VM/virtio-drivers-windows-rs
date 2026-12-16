@@ -1181,8 +1181,8 @@ impl Drop for FlipTimer {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Immutable, IntoBytes, KnownLayout, FromBytes)]
 struct BGRA {
     b: u8,
-    r: u8,
     g: u8,
+    r: u8,
     a: u8,
 }
 
@@ -1250,28 +1250,68 @@ impl Cursor {
     }
 
     pub fn write_bgra(&mut self, src: &[u8], src_stride: usize) {
+        if src_stride == 0 {
+            return;
+        }
         let dst_stride = (self.pixels.width as usize) * self.pixels.format.stride();
-        let rows = src.len() / src_stride;
+        let rows = (src.len() / src_stride).min(self.pixels.height as usize);
+        let copy_len = src_stride.min(dst_stride);
         let pixels = self.pixels.pixels.as_mut();
+        pixels.fill(0);
 
         for row in 0..rows {
-            pixels[row * dst_stride..row * dst_stride + src_stride].copy_from_slice(&src[row * src_stride..(row + 1) * src_stride]);
+            pixels[row * dst_stride..row * dst_stride + copy_len]
+                .copy_from_slice(&src[row * src_stride..row * src_stride + copy_len]);
+        }
+    }
+
+    /// Virtio-gpu hardware cursors only support alpha-blended BGRA (no XOR/ROP mode).
+    /// Render inverted (XOR) cursor pixels as opaque black with a 1px opaque white outline
+    /// on adjacent transparent pixels so cursors like the default Windows I-beam stay crisp
+    /// on white text fields and visible on dark backgrounds.
+    fn resolve_inverted(pixels: &mut [u8], dst_w: usize, w: usize, h: usize) {
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * dst_w + x;
+                if BGRA::read_from_prefix_into_u32(&pixels[idx * 4..]) != Self::TRANSPARENT {
+                    continue;
+                }
+
+                let has_inverted_neighbor =
+                    (x     > 0 && BGRA::read_from_prefix_into_u32(&pixels[(idx - 1    ) * 4..]) == Self::INVERTED) ||
+                    (x + 1 < w && BGRA::read_from_prefix_into_u32(&pixels[(idx + 1    ) * 4..]) == Self::INVERTED) ||
+                    (y > 0     && BGRA::read_from_prefix_into_u32(&pixels[(idx - dst_w) * 4..]) == Self::INVERTED) ||
+                    (y + 1 < h && BGRA::read_from_prefix_into_u32(&pixels[(idx + dst_w) * 4..]) == Self::INVERTED);
+
+                if has_inverted_neighbor {
+                    BGRA::from(Self::OPAQUE | Self::FOREGROUND).write_to_prefix(&mut pixels[idx * 4..]).unwrap();
+                }
+            }
+        }
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * dst_w + x;
+                if BGRA::read_from_prefix_into_u32(&pixels[idx * 4..]) == Self::INVERTED {
+                    BGRA::from(Self::OPAQUE | Self::BACKGROUND).write_to_prefix(&mut pixels[idx * 4..]).unwrap();
+                }
+            }
         }
     }
 
     pub fn write_mono(&mut self, mask: &[u8], mask_stride: usize) {
+        if mask_stride == 0 {
+            return;
+        }
         let dst_w = self.pixels.width as usize;
-        let w = mask_stride * 8;
-        let h = mask.len() / (mask_stride * 2);
+        let dst_h = self.pixels.height as usize;
+        let w = (mask_stride * 8).min(dst_w);
+        let h = (mask.len() / (mask_stride * 2)).min(dst_h);
         let pixels = self.pixels.pixels.as_mut();
         pixels.fill(0);
 
         let and_mask = &mask[..mask.len() / 2];
         let xor_mask = &mask[mask.len() / 2..];
-
-        //info!("{}: and: {:?}", function!(), and_mask);
-        //info!("{}: xor: {:?}", function!(), xor_mask);
-        //info!("{}: dst_w {}, w {}, h {}", function!(), dst_w, w, h);
 
         let mut has_inverted = false;
 
@@ -1306,46 +1346,18 @@ impl Cursor {
         }
 
         if has_inverted {
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = y * dst_w + x;
-                    if BGRA::read_from_prefix_into_u32(&pixels[idx * 4..]) != Self::TRANSPARENT {
-                        continue;
-                    }
-
-                    let has_inverted_neighbor =
-                        (x     > 0 && BGRA::read_from_prefix_into_u32(&pixels[(idx - 1    ) * 4..]) == Self::INVERTED) ||
-                        (x + 1 < w && BGRA::read_from_prefix_into_u32(&pixels[(idx + 1    ) * 4..]) == Self::INVERTED) ||
-                        (y > 0     && BGRA::read_from_prefix_into_u32(&pixels[(idx - dst_w) * 4..]) == Self::INVERTED) ||
-                        (y + 1 < h && BGRA::read_from_prefix_into_u32(&pixels[(idx + dst_w) * 4..]) == Self::INVERTED);
-
-                    if has_inverted_neighbor {
-                        BGRA::from(Self::OPAQUE | Self::BACKGROUND).write_to_prefix(&mut pixels[idx * 4..]).unwrap();
-                    }
-                }
-            }
-
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = y * dst_w + x;
-                    if BGRA::read_from_prefix_into_u32(&pixels[idx * 4..]) == Self::INVERTED {
-                        BGRA::from(Self::OPAQUE | Self::FOREGROUND).write_to_prefix(&mut pixels[idx * 4..]).unwrap();
-                    }
-                }
-            }
+            Self::resolve_inverted(pixels, dst_w, w, h);
         }
-
-        //for y in 0..h {
-        //    let row = &pixels[y * dst_w * 4..(y * dst_w + w) * 4];
-        //    info!("{}: {:?}", y, row);
-        //}
     }
 
-    // TODO: this seems to work for grab/grabbing cursors, but is it correct for others?
     pub fn write_masked_color(&mut self, masked_color: &[u8], mask_stride: usize) {
+        if mask_stride < 4 {
+            return;
+        }
         let dst_w = self.pixels.width as usize;
-        let w = mask_stride / 4;
-        let h = masked_color.len() / mask_stride;
+        let dst_h = self.pixels.height as usize;
+        let w = (mask_stride / 4).min(dst_w);
+        let h = (masked_color.len() / mask_stride).min(dst_h);
         let pixels = self.pixels.pixels.as_mut();
         pixels.fill(0);
 
@@ -1358,9 +1370,15 @@ impl Cursor {
                 let r = masked_color[y * mask_stride + x * 4 + 2];
                 let mask = masked_color[y * mask_stride + x * 4 + 3];
 
+                // Per WDDM DXGK_POINTERFLAGS.MaskedColor:
+                //   mask == 0x00             -> opaque RGB pixel
+                //   mask == 0xFF, rgb == 0   -> transparent (dst XOR 0 == dst)
+                //   mask == 0xFF, rgb != 0   -> XOR/invert destination (e.g. default I-beam)
                 let pix = if mask == 0 {
                     let bgr = ((r as u32) << (8 * 2)) | ((g as u32) << (8 * 1)) | ((b as u32) << (8 * 0));
                     Self::OPAQUE | bgr
+                } else if r == 0 && g == 0 && b == 0 {
+                    Self::TRANSPARENT
                 } else {
                     has_inverted = true;
                     Self::INVERTED
@@ -1371,37 +1389,7 @@ impl Cursor {
         }
 
         if has_inverted {
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = y * dst_w + x;
-                    if BGRA::read_from_prefix_into_u32(&pixels[idx * 4..]) != Self::TRANSPARENT {
-                        continue;
-                    }
-                    let idx = y * dst_w + x;
-                    if BGRA::read_from_prefix_into_u32(&pixels[idx * 4..]) != Self::TRANSPARENT {
-                        continue;
-                    }
-
-                    let has_inverted_neighbor =
-                        (x     > 0 && BGRA::read_from_prefix_into_u32(&pixels[(idx - 1    ) * 4..]) == Self::INVERTED) ||
-                        (x + 1 < w && BGRA::read_from_prefix_into_u32(&pixels[(idx + 1    ) * 4..]) == Self::INVERTED) ||
-                        (y > 0     && BGRA::read_from_prefix_into_u32(&pixels[(idx - dst_w) * 4..]) == Self::INVERTED) ||
-                        (y + 1 < h && BGRA::read_from_prefix_into_u32(&pixels[(idx + dst_w) * 4..]) == Self::INVERTED);
-
-                    if has_inverted_neighbor {
-                        BGRA::from(Self::OPAQUE | Self::BACKGROUND).write_to_prefix(&mut pixels[idx * 4..]).unwrap();
-                    }
-                }
-            }
-
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = y * dst_w + x;
-                    if BGRA::read_from_prefix_into_u32(&pixels[idx * 4..]) == Self::INVERTED {
-                        BGRA::from(Self::TRANSPARENT).write_to_prefix(&mut pixels[idx * 4..]).unwrap();
-                    }
-                }
-            }
+            Self::resolve_inverted(pixels, dst_w, w, h);
         }
     }
 
@@ -1519,43 +1507,55 @@ impl VidPnOutput {
         Ok(())
     }
 
-    pub fn update_cursor_bgra(&self, scanout: u32, chan: &GpuChannel, y_hot: u32, x_hot: u32, pixels: &[u8], stride: usize) -> Result<(), NtStatus> {
+    pub fn update_cursor_bgra(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, pixels: &[u8], stride: usize) -> Result<(), NtStatus> {
         let mut cursor = self.cursor.lock();
 
         if let Some(cursor) = cursor.as_mut() {
             cursor.set_hotspot(x_hot, y_hot);
         } else {
-            *cursor = Some(Cursor::try_new(chan, 64, 64, y_hot, x_hot, 0, 0)?);
+            *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
         }
-        cursor.as_mut().unwrap().write_bgra(pixels, stride);
-        cursor.as_ref().unwrap().transfer_pixels(chan)?;
-        cursor.as_ref().unwrap().update(chan, scanout)
+        let cursor = cursor.as_mut().unwrap();
+        cursor.write_bgra(pixels, stride);
+        cursor.transfer_pixels(chan)?;
+        if !cursor.hidden {
+            cursor.update(chan, scanout)?;
+        }
+        Ok(())
     }
 
-    pub fn update_cursor_mono(&self, scanout: u32, chan: &GpuChannel, y_hot: u32, x_hot: u32, mask: &[u8], stride: usize) -> Result<(), NtStatus> {
+    pub fn update_cursor_mono(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, mask: &[u8], stride: usize) -> Result<(), NtStatus> {
         let mut cursor = self.cursor.lock();
 
         if let Some(cursor) = cursor.as_mut() {
             cursor.set_hotspot(x_hot, y_hot);
         } else {
-            *cursor = Some(Cursor::try_new(chan, 64, 64, y_hot, x_hot, 0, 0)?);
+            *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
         }
-        cursor.as_mut().unwrap().write_mono(mask, stride);
-        cursor.as_ref().unwrap().transfer_pixels(chan)?;
-        cursor.as_ref().unwrap().update(chan, scanout)
+        let cursor = cursor.as_mut().unwrap();
+        cursor.write_mono(mask, stride);
+        cursor.transfer_pixels(chan)?;
+        if !cursor.hidden {
+            cursor.update(chan, scanout)?;
+        }
+        Ok(())
     }
 
-    pub fn update_cursor_masked_color(&self, scanout: u32, chan: &GpuChannel, y_hot: u32, x_hot: u32, masked_color: &[u8], stride: usize) -> Result<(), NtStatus> {
+    pub fn update_cursor_masked_color(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, masked_color: &[u8], stride: usize) -> Result<(), NtStatus> {
         let mut cursor = self.cursor.lock();
 
         if let Some(cursor) = cursor.as_mut() {
             cursor.set_hotspot(x_hot, y_hot);
         } else {
-            *cursor = Some(Cursor::try_new(chan, 64, 64, y_hot, x_hot, 0, 0)?);
+            *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
         }
-        cursor.as_mut().unwrap().write_masked_color(masked_color, stride);
-        cursor.as_ref().unwrap().transfer_pixels(chan)?;
-        cursor.as_ref().unwrap().update(chan, scanout)
+        let cursor = cursor.as_mut().unwrap();
+        cursor.write_masked_color(masked_color, stride);
+        cursor.transfer_pixels(chan)?;
+        if !cursor.hidden {
+            cursor.update(chan, scanout)?;
+        }
+        Ok(())
     }
 }
 
