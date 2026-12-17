@@ -723,6 +723,7 @@ struct Queue<const Q: u16, const SIZE: usize, const FAST: usize, const IN: usize
 
 const DEFAULT_BLOCKING_TIMEOUT: NtTime = NtTime::relative_ms(5_000);
 
+
 #[derive(Clone)]
 struct QueueChannel<const IN: usize, const OUT: usize>(Pin<Arc<AsyncQueue<Buffer<IN, OUT>>>>);
 
@@ -1709,9 +1710,19 @@ impl FenceSubmission {
         let (now, freq) = ke_query_performance_counter();
 
         let dt = now - self.timestamp;
+        let limit = EngineState::RESPONSIVE_TIMEOUT_SEC * freq;
 
-        if dt >= EngineState::RESPONSIVE_TIMEOUT_SEC * freq {
-            warn!("{}: timeout {:?}: now {}, freq {}, dt {}", function!(), self, now, freq, dt);
+        if dt >= limit {
+            let freq = freq.max(1);
+            warn!(
+                "{}: fence {} (virtio {}) on {:?} timed out after {} ms (limit {} ms)",
+                function!(),
+                self.dxgk_fence,
+                self.virtio_fence,
+                self.engine,
+                dt * 1000 / freq,
+                limit * 1000 / freq,
+            );
             true
         } else {
             false
@@ -1820,6 +1831,21 @@ impl GpuData {
     }
 
     fn begin_reset(&self) {
+        // Snapshot what the reset is about to throw away: outstanding Dxgk
+        // fences per engine and virtio fences the host never signalled.  A
+        // non-zero virtio count after a restart is the smoking gun for "host
+        // stopped answering", a zero count points at the guest submit path.
+        let unsignaled = self.fence.unsignaled.read().len();
+        let pending: usize = self.engines.iter().map(|engine| engine.pending_fences.lock().len()).sum();
+        if unsignaled != 0 || pending != 0 {
+            warn!(
+                "{}: reset with {} virtio fences unsignalled, {} dxgk fences pending",
+                function!(), unsignaled, pending
+            );
+        }
+        crate::bringup::record("TdrUnsignalledFences", unsignaled as u32);
+        crate::bringup::record("TdrPendingFences", pending as u32);
+
         self.reset_epoch.fetch_add(1, Ordering::AcqRel);
         self.resetting.store(true, Ordering::Release);
     }
@@ -2742,6 +2768,22 @@ impl GpuChannel {
         Ok(())
     }
 
+    /// Disable a scanout on the host (resource_id 0, as defined by virtio-gpu).
+    /// Must be sent before the OS frees the presented surface: a host that keeps
+    /// scanning out a released resource is how a display switch turns into a
+    /// faulted GPU and a 0x116.
+    pub fn clear_scanout(&self, scanout: u32) -> Result<(), NtStatus> {
+        let cmd = commands::SetScanout {
+            header: self.new_header(commands::Command::SET_SCANOUT, false, None, None),
+            rect: commands::Rect { width: 0, height: 0, x: 0, y: 0 },
+            scanout_id: scanout,
+            resource_id: 0,
+        };
+
+        self.control.request_async::<_, commands::CtrlHeader>(cmd, Callback::None)?;
+
+        Ok(())
+    }
     pub fn set_scanout_blob(&self, rect: commands::Rect, scanout: u32, res_id: NonZero<u32>, info: BlobInfo) -> Result<(), NtStatus> {
         let cmd = commands::SetScanoutBlob {
             header: self.new_header(commands::Command::SET_SCANOUT_BLOB, false, None, None),
@@ -3004,7 +3046,7 @@ impl QueueHandler {
                 };
                 timeout(NtTime::relative_ms(5)) => {
                     // Poll fallback for lost device interrupts: Gunyah never
-                    // wakes a WFI vCPU for the INTx (win3d/docs/GPU间隔卡顿-20260918.md),
+                    // wakes a WFI vCPU for the INTx (win3d/docs/GPU闂傛挳娈ч崡锟犮€?20260918.md),
                     // so during blob-allocation storms the irq events stay unset and
                     // every blocking request (D3DKMTAllocate et al) freezes the desktop
                     // ~1s until a timer wake. Draining the used rings here bounds that
