@@ -531,6 +531,7 @@ impl Device {
         Ok(copy)
     }
 
+
     pub fn present(&self, present: &mut DXGKARG_PRESENT) -> Result<(), NtStatus> {
         trace!("{}: device: {:?}, flags: {:?}", function!(), self, present.Flags);
 
@@ -574,6 +575,7 @@ impl Device {
 
         trace!("{}: src: {:?}", function!(), src_alloc);
         trace!("{}: dst: {:?}", function!(), dst_alloc);
+
 
         let patchloc_out = slice_from_raw_parts_mut(present.pPatchLocationListOut, present.PatchLocationListOutSize as _);
 
