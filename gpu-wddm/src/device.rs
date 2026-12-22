@@ -8,6 +8,7 @@ use core::{
     ptr::NonNull,
     iter::zip,
     mem::transmute,
+    sync::atomic::{AtomicU32, Ordering},
     fmt,
 };
 
@@ -162,6 +163,7 @@ impl Drop for QueryBuffer {
 pub struct Device {
     pub tag: u64,
     chan: GpuChannel,
+    present_rotation: Arc<AtomicU32>,
     main_context: RwLock<Option<Context3D>>,
     virgl_blit_context: RwLock<Option<VirglBlitContext>>,
     query_buffer: SpinMutex<Option<QueryBuffer>>,
@@ -191,6 +193,7 @@ impl Device {
         Ok(Arc::try_new(Self {
             tag: VIRTIO_GPU_DEVICE_TAG,
             chan: parent.queue_channel().ok_or(STATUS::REINITIALIZATION_NEEDED)?,
+            present_rotation: parent.present_rotation.clone(),
             main_context: RwLock::new(None),
             virgl_blit_context: RwLock::new(None),
             query_buffer: SpinMutex::new(None),
@@ -366,6 +369,7 @@ impl Device {
         dst_subrects: &[RECT],
         cover_rect: &RECT,
         (dx, dy): (i32, i32),
+        rotation: Option<PresentRotation>,
     ) -> Result<LocalCopyParams, crate::bringup::runtime::Stat> {
         use crate::bringup::runtime::{self as diag, Slot, Stat};
 
@@ -460,28 +464,44 @@ impl Device {
         if src.modifier != 0 || dst.modifier != 0 {
             return Err(Stat::PresentLocalIneligibleTiled);
         }
-        if src.stride == 0 || dst.stride == 0 {
+        if src.width as u64 * 4 > src.stride as u64 || dst.width as u64 * 4 > dst.stride as u64 {
             return Err(Stat::PresentLocalIneligibleStride);
         }
         let (Some(src_bgra), Some(dst_bgra)) = (bgra_order(src.format), bgra_order(dst.format)) else {
             return Err(Stat::PresentLocalIneligibleFormatUnsupported);
         };
         // The whole image must fit the backing at the advertised stride.
-        if (src.height as u64 - 1) * src.stride as u64 + src.width as u64 * 4 > src.size ||
+        if src.height == 0 || dst.height == 0 ||
+            (src.height as u64 - 1) * src.stride as u64 + src.width as u64 * 4 > src.size ||
             (dst.height as u64 - 1) * dst.stride as u64 + dst.width as u64 * 4 > dst.size {
             return Err(Stat::PresentLocalIneligibleBounds);
         }
 
         let src_rect = present.SrcRect;
         let dst_rect = present.DstRect;
-        if src_rect.right - src_rect.left != dst_rect.right - dst_rect.left ||
-            src_rect.bottom - src_rect.top != dst_rect.bottom - dst_rect.top {
-            return Err(Stat::PresentLocalIneligibleScaled);
-        }
-
-        for r in dst_subrects {
-            if !inside(r, dst.width, dst.height) || !inside(&(*r + (dx, dy)), src.width, src.height) {
+        if let Some(rotation) = rotation {
+            if !inside(&src_rect, src.width, src.height) || !inside(&dst_rect, dst.width, dst.height) ||
+                dst_subrects.iter().any(|r| !inside(r, dst.width, dst.height) ||
+                    r.left < dst_rect.left || r.top < dst_rect.top ||
+                    r.right > dst_rect.right || r.bottom > dst_rect.bottom) {
                 return Err(Stat::PresentLocalIneligibleBounds);
+            }
+            let mut dimensions = (src_rect.right - src_rect.left, src_rect.bottom - src_rect.top);
+            if rotation.turns % 2 == 1 {
+                dimensions = (dimensions.1, dimensions.0);
+            }
+            if dimensions != (dst_rect.right - dst_rect.left, dst_rect.bottom - dst_rect.top) {
+                return Err(Stat::PresentLocalIneligibleScaled);
+            }
+        } else {
+            if src_rect.right - src_rect.left != dst_rect.right - dst_rect.left ||
+                src_rect.bottom - src_rect.top != dst_rect.bottom - dst_rect.top {
+                return Err(Stat::PresentLocalIneligibleScaled);
+            }
+            for r in dst_subrects {
+                if !inside(r, dst.width, dst.height) || !inside(&(*r + (dx, dy)), src.width, src.height) {
+                    return Err(Stat::PresentLocalIneligibleBounds);
+                }
             }
         }
         if dst_subrects.len() > 4 {
@@ -500,6 +520,7 @@ impl Device {
         dst_subrects: &[RECT],
         cover_rect: RECT,
         (dx, dy): (i32, i32),
+        rotation: Option<PresentRotation>,
     ) -> Result<Box<LocalCopy>, NtStatus> {
         use crate::bringup::runtime::{self as diag, Slot};
         let src_base = src_alloc.kernel_address().inspect_err(|e| {
@@ -511,9 +532,10 @@ impl Device {
             diag::set(Slot::LocalCopyMapFailStatus, e.0.to_u32());
         })?;
         let mut rects: SmallVec<[RECT; 4]> = SmallVec::new();
-        if dst_subrects.len() > rects.inline_size() {
+        if dst_subrects.len() > rects.inline_size() && rotation.is_none() {
             rects.push(cover_rect);
         } else {
+            rects.try_reserve(dst_subrects.len()).map_err(|_| STATUS::NO_MEMORY)?;
             rects.extend_from_slice(dst_subrects);
         }
         let copy = Box::try_new(LocalCopy {
@@ -526,6 +548,7 @@ impl Device {
             swizzle: params.swizzle,
             dx,
             dy,
+            rotation,
             rects,
         })?;
         Ok(copy)
@@ -619,6 +642,15 @@ impl Device {
 
         let dx = present.SrcRect.left - present.DstRect.left;
         let dy = present.SrcRect.top  - present.DstRect.top;
+        let turns = self.present_rotation.load(Ordering::Acquire);
+        let rotation = (present.Flags.Rotate() && turns != 0).then_some(PresentRotation {
+            turns,
+            source: present.SrcRect,
+            destination: present.DstRect,
+        });
+        if rotation.is_some() && Arc::ptr_eq(&src_alloc, &dst_alloc) {
+            return Err(NtStatus(STATUS::NOT_SUPPORTED));
+        }
 
         if (present.DmaBufferPrivateDataSize as usize) < size_of::<CommandDmaPrivate>() {
             error!("{}: no dma private data (not enough space: {} < size_of::<CommandDmaPrivate>())", function!(), present.DmaBufferPrivateDataSize);
@@ -635,13 +667,13 @@ impl Device {
         {
             use crate::bringup::runtime::{self as diag, Stat};
             diag::hit(Stat::PresentEnter);
-            let eligible = Self::present_local_copy_eligible(&src_alloc, &dst_alloc, present, dst_subrects, &cover_rect, (dx, dy));
+            let eligible = Self::present_local_copy_eligible(&src_alloc, &dst_alloc, present, dst_subrects, &cover_rect, (dx, dy), rotation);
             match &eligible {
                 Ok(_) => diag::hit(Stat::PresentLocalEligible),
                 Err(reason) => diag::hit(*reason),
             }
-            if let Ok(params) = eligible && present_local_copy_enabled() {
-                match Self::build_local_copy(&src_alloc, &dst_alloc, params, dst_subrects, cover_rect, (dx, dy)) {
+            if let Ok(params) = eligible && (present_local_copy_enabled() || rotation.is_some()) {
+                match Self::build_local_copy(&src_alloc, &dst_alloc, params, dst_subrects, cover_rect, (dx, dy), rotation) {
                     Ok(copy) => {
                         // dxgkrnl only submits a packet with DMA content; the
                         // bytes themselves are never interpreted for this path.
@@ -671,10 +703,18 @@ impl Device {
                     },
                     Err(status) => {
                         diag::hit(Stat::PresentLocalMapFail);
+                        if rotation.is_some() {
+                            return Err(status);
+                        }
                         warn!("{}: local copy mapping failed ({:?}), using virgl blit: src {:?} dst {:?}", function!(), status, src_alloc, dst_alloc);
                     },
                 }
             }
+        }
+
+        if rotation.is_some() {
+            warn!("{}: rotated present requires mapped linear surfaces", function!());
+            return Err(NtStatus(STATUS::NOT_SUPPORTED));
         }
 
         src.ensure_virgl_attached().inspect_err(|e|

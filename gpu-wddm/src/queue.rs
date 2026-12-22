@@ -2742,7 +2742,7 @@ impl GpuChannel {
         Ok(())
     }
 
-    pub fn set_scanout_blob(&self, rect: commands::Rect, scanout: u32, res_id: NonZero<u32>, info: BlobInfo) -> Result<(), NtStatus> {
+    pub fn set_scanout_blob(&self, rect: commands::Rect, scanout: u32, res_id: NonZero<u32>, info: BlobInfo, rotation: u32) -> Result<(), NtStatus> {
         let cmd = commands::SetScanoutBlob {
             header: self.new_header(commands::Command::SET_SCANOUT_BLOB, false, None, None),
             rect,
@@ -2751,7 +2751,11 @@ impl GpuChannel {
             width: info.width,
             height: info.height,
             format: info.format,
-            _padding: 0,
+            // DroidVM crosvm scanout blob extension. Zero retains the standard layout.
+            _padding: match rotation {
+                1..=3 => 0x4456_5200 | rotation,
+                _ => 0,
+            },
             strides: info.strides,
             offsets: info.offsets,
         };

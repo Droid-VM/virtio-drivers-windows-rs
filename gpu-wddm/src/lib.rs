@@ -59,6 +59,8 @@ mod allocation;
 mod command;
 mod virgl;
 mod vidpn;
+mod display_power;
+
 mod process;
 mod bringup;
 mod boot_pool;
@@ -359,7 +361,7 @@ unsafe extern "C" fn start_device(adapter: HANDLE, start_info: *mut DXGK_START_I
     let num_outputs = check_arg!(mut num_outputs);
     let num_children = check_arg!(mut num_children);
 
-    match gpu.start(start_info, interface) {
+    match gpu.start(start_info, interface, true) {
         Ok(n_scanouts) => {
             bringup::event("StartDeviceReturn", 0);
             bringup::record("StartDeviceStatus", 0);
@@ -414,9 +416,10 @@ unsafe extern "C" fn set_power_state(
     device_power_state: DEVICE_POWER_STATE,
     action_type: POWER_ACTION,
 ) -> NTSTATUS {
-    warn!("{}", function!());
-
-    //STATUS::NOT_IMPLEMENTED.to_u32()
+    let gpu = check_handle!(adapter: Adapter);
+    if let Some(panel) = gpu.panel_power() {
+        panel.device(hardware_uid, device_power_state.0 as i32);
+    }
     STATUS::SUCCESS.to_u32()
 }
 
@@ -1631,8 +1634,11 @@ unsafe extern "C" fn enum_vidpn_cofunc_modality(adapter: HANDLE, enum_cofunc_mod
 }
 
 unsafe extern "C" fn set_vidpn_source_visibility(adapter: HANDLE, set_vidpn_source_visibility: *const DXGKARG_SETVIDPNSOURCEVISIBILITY) -> NTSTATUS {
-    debug!("{}: not implemented", function!());
-
+    let gpu = check_handle!(adapter: Adapter);
+    let visibility = check_arg!(set_vidpn_source_visibility);
+    if let Some(panel) = gpu.panel_power() {
+        panel.visible(visibility.VidPnSourceId, visibility.Visible != 0);
+    }
     STATUS::SUCCESS.to_u32()
 }
 
@@ -1704,12 +1710,15 @@ unsafe extern "C" fn query_vidpn_hw_capability(adapter: HANDLE, vidpn_hw_caps: *
         Err(e) => return e.0.to_u32(),
     };
 
-    assert!(vidpn_hw_caps.SourceId < num_scanouts);
-    assert!(vidpn_hw_caps.TargetId < num_scanouts);
+    if vidpn_hw_caps.SourceId >= num_scanouts || vidpn_hw_caps.TargetId >= num_scanouts {
+        return STATUS::INVALID_PARAMETER.to_u32();
+    }
 
-    // FIXME: we cannot really do any of these
-    //vidpn_hw_caps.VidPnHWCaps.set_DriverRotation(true as _);
-    vidpn_hw_caps.VidPnHWCaps.set_DriverRotation(false as _);
+    let needs_rotation_blit = match gpu.path_needs_rotation_blit(vidpn_hw_caps) {
+        Ok(needs_rotation_blit) => needs_rotation_blit,
+        Err(status) => return status.0.to_u32(),
+    };
+    vidpn_hw_caps.VidPnHWCaps.set_DriverRotation(needs_rotation_blit as _);
     vidpn_hw_caps.VidPnHWCaps.set_DriverScaling(false as _);
     vidpn_hw_caps.VidPnHWCaps.set_DriverCloning(false as _);
     vidpn_hw_caps.VidPnHWCaps.set_DriverColorConvert(true as _);
