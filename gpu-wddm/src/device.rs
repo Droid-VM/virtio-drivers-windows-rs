@@ -643,7 +643,10 @@ impl Device {
         let dx = present.SrcRect.left - present.DstRect.left;
         let dy = present.SrcRect.top  - present.DstRect.top;
         let turns = self.present_rotation.load(Ordering::Acquire);
-        let rotation = (present.Flags.Rotate() && turns != 0).then_some(PresentRotation {
+        if present.Flags.Rotate() && !(1..=3).contains(&turns) {
+            return Err(NtStatus(STATUS::NOT_SUPPORTED));
+        }
+        let rotation = present.Flags.Rotate().then_some(PresentRotation {
             turns,
             source: present.SrcRect,
             destination: present.DstRect,

@@ -1708,6 +1708,7 @@ impl Adapter {
                     let rect = commands::Rect { x: 0, y: 0, width, height };
                     match boot_chan.set_scanout(rect, 0, framebuffer.id) {
                         Ok(()) => {
+                            boot_chan.kick();
                             crate::bringup::record("BootFramebufferScanout", 1);
                             state.boot_framebuffer = Some(framebuffer);
                         },
@@ -4062,32 +4063,20 @@ impl Adapter {
             }
 
             if (enum_cofunc_modality.EnumPivotType != D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE::D3DKMDT_EPT_ROTATION) || (enum_cofunc_modality.EnumPivot.VidPnSourceId != path.VidPnSourceId) || (enum_cofunc_modality.EnumPivot.VidPnTargetId != path.VidPnTargetId) {
-                // Advertise the rotation set whenever the path is not already pinned to a
-                // non-identity rotation. Windows pins the path to identity while it builds the
-                // initial topology, so gating this on UNPINNED meant the driver never reported
-                // Rotate90/180/270 at all and the OS offered no rotation control.
-                if path.ContentTransformation.Rotation == D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_UNPINNED
-                    || path.ContentTransformation.Rotation == D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_IDENTITY {
-                    debug!("{}: updating rotation support for the present path", function!());
-
-                    new_present_path = new_present_path.or(Some(*path));
-                    let content_transformation = &mut new_present_path.as_mut().unwrap().ContentTransformation;
-
-                    content_transformation.RotationSupport = unsafe { zeroed() };
-                    content_transformation.RotationSupport.set_Identity(true as _);
-                    // Windows only offers the rotation option (and its auto-rotation) when the
-                    // display driver advertises it. Gating that on a single scanout left the VM
-                    // with no rotation entry at all whenever the host reported more than one, so
-                    // advertise it whenever there is a scanout to rotate.
-                    let supports_rotation = state.num_scanouts > 0;
-                    content_transformation.RotationSupport.set_Rotate90(supports_rotation as _);
-                    content_transformation.RotationSupport.set_Rotate180(supports_rotation as _);
-                    content_transformation.RotationSupport.set_Rotate270(supports_rotation as _);
-                    content_transformation.RotationSupport.set_Offset0(true as _);
-                    content_transformation.RotationSupport.set_Offset90(false as _);
-                    content_transformation.RotationSupport.set_Offset180(false as _);
-                    content_transformation.RotationSupport.set_Offset270(false as _);
-                }
+                debug!("{}: updating rotation support for the present path", function!());
+                new_present_path = new_present_path.or(Some(*path));
+                let content_transformation = &mut new_present_path.as_mut().unwrap().ContentTransformation;
+                content_transformation.RotationSupport = unsafe { zeroed() };
+                content_transformation.RotationSupport.set_Identity(true as _);
+                // Rotation state is shared by the adapter, including on pinned paths.
+                let supports_rotation = state.num_scanouts == 1;
+                content_transformation.RotationSupport.set_Rotate90(supports_rotation as _);
+                content_transformation.RotationSupport.set_Rotate180(supports_rotation as _);
+                content_transformation.RotationSupport.set_Rotate270(supports_rotation as _);
+                content_transformation.RotationSupport.set_Offset0(true as _);
+                content_transformation.RotationSupport.set_Offset90(false as _);
+                content_transformation.RotationSupport.set_Offset180(false as _);
+                content_transformation.RotationSupport.set_Offset270(false as _);
             }
 
             if let Some(new_present_path) = new_present_path {
