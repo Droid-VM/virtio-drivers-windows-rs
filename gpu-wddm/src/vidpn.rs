@@ -9,6 +9,7 @@ use core::{
         DerefMut,
     },
     sync::atomic::{
+        AtomicU32,
         AtomicU64,
         AtomicPtr,
         AtomicBool,
@@ -879,6 +880,17 @@ impl<'a> DerefMut for MonitorModeGuardMut<'a> {
     }
 }
 
+pub fn rotation_quarter_turns(rotation: D3DKMDT_VIDPN_PRESENT_PATH_ROTATION) -> Option<u32> {
+    type Rotation = D3DKMDT_VIDPN_PRESENT_PATH_ROTATION;
+    match rotation {
+        Rotation::D3DKMDT_VPPR_IDENTITY => Some(0),
+        Rotation::D3DKMDT_VPPR_ROTATE90 => Some(1),
+        Rotation::D3DKMDT_VPPR_ROTATE180 => Some(2),
+        Rotation::D3DKMDT_VPPR_ROTATE270 => Some(3),
+        _ => None,
+    }
+}
+
 pub fn check_vidpn_present_path(num_scanouts: u8, path: &D3DKMDT_VIDPN_PRESENT_PATH) -> Result<(), NtStatus> {
     trace!("{}", function!());
     if path.VidPnSourceId >= num_scanouts as _ {
@@ -898,6 +910,7 @@ pub fn check_vidpn_present_path(num_scanouts: u8, path: &D3DKMDT_VIDPN_PRESENT_P
     match path.ContentTransformation.Scaling {
         D3DKMDT_VIDPN_PRESENT_PATH_SCALING::D3DKMDT_VPPS_IDENTITY |
         D3DKMDT_VIDPN_PRESENT_PATH_SCALING::D3DKMDT_VPPS_CENTERED |
+        D3DKMDT_VIDPN_PRESENT_PATH_SCALING::D3DKMDT_VPPS_UNPINNED |
         D3DKMDT_VIDPN_PRESENT_PATH_SCALING::D3DKMDT_VPPS_NOTSPECIFIED |
         D3DKMDT_VIDPN_PRESENT_PATH_SCALING::D3DKMDT_VPPS_UNINITIALIZED => {},
         _ => {
@@ -907,9 +920,10 @@ pub fn check_vidpn_present_path(num_scanouts: u8, path: &D3DKMDT_VIDPN_PRESENT_P
     }
     match path.ContentTransformation.Rotation {
         D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_IDENTITY |
-        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_ROTATE90 |
+        D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_UNPINNED |
         D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_NOTSPECIFIED |
         D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_UNINITIALIZED => {},
+        rotation if num_scanouts == 1 && rotation_quarter_turns(rotation).is_some() => {},
         _ => {
             error!("{}: invalid rotation: {:?}", function!(), path.ContentTransformation.Rotation);
             return Err(NtStatus(STATUS::GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED))
@@ -996,6 +1010,9 @@ impl MonitorMode {
 }
 
 pub struct FlipTimerContext {
+    pub panel: crate::display_power::PanelPower,
+    pub black: Option<NonZero<u32>>,
+    pub blank_sent: AtomicBool,
     pub refresh_rates: [u32; 16],
     pub refresh_phases: [AtomicU64; 16],
     pub timer_rate: u8,
@@ -1003,6 +1020,7 @@ pub struct FlipTimerContext {
     pub addrs: [AtomicU64; 16],
     //pub addrs: [(AtomicU64, AtomicPtr<Allocation>); 16],
     pub flipq: [Option<Arc<ArrayQueue<(Weak<Allocation>, u64)>>>; 16],
+    pub present_rotation: Arc<AtomicU32>,
     pub vsync_enabled: AtomicBool,
     pub chan: GpuChannel,
 }
@@ -1029,6 +1047,30 @@ impl FlipTimerContext {
                 Ordering::Relaxed,
             );
             if !due { continue; }
+
+            // Do this before the empty-queue early return. Windows can stop
+            // presenting immediately after switching the panel off.
+            if let (0, Some(black)) = (i, self.black) {
+                if self.panel.blank() {
+                    if !self.blank_sent.load(Ordering::Acquire) {
+                        let rect = self.rects[0];
+                        if self.chan.set_scanout(rect, 0, black).is_ok() {
+                            scanout_sent = true;
+                            if self.chan.resource_flush(black, rect).is_ok() {
+                                self.blank_sent.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    // Retire flips normally for dxgkrnl, without posting them.
+                    if let Some((_, addr)) = q.pop() {
+                        self.addrs[0].store(addr, Ordering::Release);
+                    }
+                    let addr = self.addrs[0].load(Ordering::Acquire);
+                    scanouts[0] = Some(PHYSICAL_ADDRESS { QuadPart: addr as i64 });
+                    continue;
+                }
+                self.blank_sent.store(false, Ordering::Release);
+            }
 
             let Some((weak, addr)) = q.pop() else {
                 let addr = self.addrs[i].load(Ordering::Acquire);
@@ -1103,7 +1145,10 @@ impl FlipTimerContext {
                         continue;
                     };
 
-                    let _ = self.chan.set_scanout_blob(self.rects[i], i as u32, res_id, info).inspect_err(|e|
+                    // WDDM describes the desktop angle counterclockwise. Android's
+                    // clockwise buffer transform of the same magnitude straightens it.
+                    let rotation = self.present_rotation.load(Ordering::Acquire);
+                    let _ = self.chan.set_scanout_blob(self.rects[i], i as u32, res_id, info, rotation).inspect_err(|e|
                         error!("{}: failed to set scanout: {:?}", function!(), e)
                     );
                 },

@@ -908,6 +908,8 @@ struct AdapterState {
     queue_handler: QueueHandler,
 
     system_display_info: Option<DXGK_DISPLAY_INFORMATION>,
+    boot_framebuffer: Option<crate::vidpn::Framebuffer>,
+    blank_framebuffer: Option<crate::vidpn::Framebuffer>,
     empty_cursor: Option<Cursor>,
     outputs: [Option<VidPnOutput>; 16],
     source_target_map: [SmallVec<[D3DDDI_VIDEO_PRESENT_TARGET_ID; 16]>; 16]
@@ -1197,6 +1199,8 @@ pub struct Adapter {
     device: NonNull<UnsafeCell<DEVICE_OBJECT>>,
     state: InitOption<AdapterState>,
     flip_timer: Option<FlipTimer>,
+    pub(crate) present_rotation: Arc<AtomicU32>,
+
     thermal_worker: Option<ThermalWorker>,
     /// Callback data needed to rebuild the transport after a TDR reset.
     start_info: Option<DXGK_START_INFO>,
@@ -1314,6 +1318,8 @@ impl Adapter {
             device: device,
             state <- InitOption::none(),
             flip_timer: None,
+            present_rotation: Arc::try_new(AtomicU32::new(0))?,
+
             thermal_worker: None,
             start_info: None,
             start_interface: None,
@@ -1422,7 +1428,12 @@ impl Adapter {
         return Ok(interrupt_flags.unwrap());
     }
 
-    pub fn start(&mut self, start_info: &DXGK_START_INFO, interface: DXGKRNL_INTERFACE) -> Result<u8, NtStatus> {
+    pub fn start(
+        &mut self,
+        start_info: &DXGK_START_INFO,
+        interface: DXGKRNL_INTERFACE,
+        pnp_start: bool,
+    ) -> Result<u8, NtStatus> {
         crate::bringup::record("StartStage", 1);
         trace!("{}", function!());
 
@@ -1536,6 +1547,8 @@ impl Adapter {
             queue_handler <- QueueHandler::new(pci_transport, pci_root.configuration_access, *negotiated_features, shmem),
             max_simultaneously_running_commands <- init_array_from_fn(|_| AtomicU32::new(0)),
             system_display_info: None,
+            boot_framebuffer: None,
+            blank_framebuffer: None,
             empty_cursor: None,
             outputs <- init_array_from_fn(|_| None),
             source_target_map <- init_array_from_fn(|_| SmallVec::new()),
@@ -1600,13 +1613,27 @@ impl Adapter {
         //if false {
         if true {
 
+        // Allocate only at PASSIVE_LEVEL. Keep backing pages with device state
+        // through queue reset. A failed optional allocation must not block boot.
+        let r = rects[0];
+        if num_scanouts == 1 && r.width != 0 && r.height != 0
+            && u64::from(r.width) * u64::from(r.height) <= 4096 * 2160 {
+            state.blank_framebuffer = crate::vidpn::Framebuffer::try_new(
+                &chan, r.width, r.height, commands::Format::B8G8R8X8UNORM
+            ).inspect_err(|e| warn!("blank framebuffer unavailable: {:?}", e)).ok();
+        }
         let flip_timer = FlipTimer::try_new(FlipTimerContext {
+            panel: Default::default(),
+            black: state.blank_framebuffer.as_ref().map(|fb| fb.id),
+            blank_sent: AtomicBool::new(false),
+
             timer_rate: refresh_rates.iter().copied().max().unwrap_or(60).max(1) as u8,
             refresh_rates,
             refresh_phases: [const { AtomicU64::new(0) }; 16],
             rects,
             addrs,
             flipq,
+            present_rotation: self.present_rotation.clone(),
             vsync_enabled,
             chan,
         }).inspect_err(|e|
@@ -1624,8 +1651,75 @@ impl Adapter {
             self.thermal_worker = ThermalWorker::start(state.queue_handler.chan.clone(), drm_size);
         }
 
-        if is_vga {
-            state.system_display_info = Some(state.queue_handler.dxgk_interface().acquire_post_display_ownership()?);
+        // A UEFI boot display can belong to a non-VGA PCI adapter. Query it
+        // during PnP start, when the operating system permits this callback.
+        if pnp_start {
+            match state.queue_handler.dxgk_interface().acquire_post_display_ownership() {
+                Ok(info) => {
+                    crate::bringup::record("PostDisplayAcquireStatus", STATUS::SUCCESS.to_u32());
+                    crate::bringup::record("PostDisplayWidth", info.Width);
+                    if info.Width != 0 {
+                        state.system_display_info = Some(info);
+                    }
+                },
+                Err(error) => {
+                    crate::bringup::record("PostDisplayAcquireStatus", error.0.to_u32());
+                    warn!("{}: no POST display information: {:?}", function!(), error);
+                },
+            }
+        }
+
+        // Synthesize the POST display description when the OS does not hand one
+        // over. A non-VGA PCI adapter never receives DxgkCbAcquirePostDisplayOwnership
+        // information while the Basic Display adapter owns the boot framebuffer, and
+        // an empty description keeps that adapter alive as a second monitor. Reporting
+        // the mode we are actually scanning out lets dxgkrnl retire it.
+        if num_scanouts != 0 && state.system_display_info.is_none() {
+            let (width, height) = state
+                .outputs
+                .iter()
+                .flatten()
+                .next()
+                .map(|output| (output.rect.width.max(640), output.rect.height.max(480)))
+                .unwrap_or((1024, 768));
+            state.system_display_info = Some(DXGK_DISPLAY_INFORMATION {
+                Width: width,
+                Height: height,
+                Pitch: width * 4,
+                ColorFormat: D3DDDIFORMAT::D3DDDIFMT_X8R8G8B8,
+                PhysicAddress: unsafe { zeroed() },
+                TargetId: 0,
+                AcpiId: 0,
+            });
+            crate::bringup::record("PostDisplaySynthesized", 1);
+        }
+
+        // A non-VGA adapter has to own the scanout itself. Keep a driver-created
+        // framebuffer on screen until the first real primary allocation is set;
+        // without it dxgkrnl sees a stalled display path and reports Code 43.
+        if !state.is_vga && num_scanouts != 0 {
+            let (width, height) = state
+                .system_display_info
+                .map(|info| (info.Width.max(640), info.Height.max(480)))
+                .unwrap_or((1024, 768));
+            let boot_chan = state.queue_handler.channel();
+            match crate::vidpn::Framebuffer::try_new(&boot_chan, width, height, commands::Format::B8G8R8A8UNORM) {
+                Ok(framebuffer) => {
+                    let rect = commands::Rect { x: 0, y: 0, width, height };
+                    match boot_chan.set_scanout(rect, 0, framebuffer.id) {
+                        Ok(()) => {
+                            boot_chan.kick();
+                            crate::bringup::record("BootFramebufferScanout", 1);
+                            state.boot_framebuffer = Some(framebuffer);
+                        },
+                        Err(error) => {
+                            crate::bringup::record("BootFramebufferScanout", error.0.to_u32());
+                            let _ = framebuffer.destroy(&boot_chan);
+                        },
+                    }
+                },
+                Err(error) => crate::bringup::record("BootFramebufferCreate", error.0.to_u32()),
+            }
         }
 
         //Err(NtStatus(STATUS::UNSUCCESSFUL))
@@ -1727,7 +1821,11 @@ impl Adapter {
 
                 driver_caps.GpuEngineTopology.NbAsymetricProcessingNodes = Engine::TOTAL_COUNT;
                 driver_caps.SupportSmoothRotation = false as _;
-                driver_caps.SupportNonVGA = state.is_vga as _;
+                // The adapter is a non-VGA PCI display controller, so it must
+                // claim non-VGA support; otherwise Windows keeps the boot Basic
+                // Display adapter as primary and the driver never owns the scanout
+                // (which shows up as a phantom monitor and a greyed-out display list).
+                driver_caps.SupportNonVGA = true as _;
 
                 driver_caps.MaxPointerWidth = 64;
                 driver_caps.MaxPointerHeight = 64;
@@ -2396,6 +2494,7 @@ impl Adapter {
         if let Some(tw) = self.thermal_worker.take() {
             tw.stop();
         }
+        self.present_rotation.store(0, Ordering::Release);
         let result = if let Some(flip_timer) = self.flip_timer.take() {
             flip_timer.stop()
         } else {
@@ -2455,7 +2554,7 @@ impl Adapter {
         let start_info = self.start_info.ok_or(NtStatus(STATUS::REINITIALIZATION_NEEDED))?;
         let interface = self.start_interface.ok_or(NtStatus(STATUS::REINITIALIZATION_NEEDED))?;
         crate::bringup::record("TdrRestartStage", 31);
-        let result = self.start(&start_info, interface);
+        let result = self.start(&start_info, interface, false);
         crate::bringup::record("TdrRestartStage", 32);
         result
     }
@@ -2463,7 +2562,30 @@ impl Adapter {
     pub fn stop_and_release(&mut self) -> Result<DXGK_DISPLAY_INFORMATION, NtStatus> {
         trace!("{}", function!());
         let state = check_state!(self)?;
-        let info = state.system_display_info.unwrap();
+        // dxgkrnl always exercises the release path for a non-VGA adapter. Falling
+        // back to the mode we are scanning out is better than failing the whole
+        // stop: a NOT_SUPPORTED here is reported as Code 43 on the device.
+        let info = match state.system_display_info {
+            Some(info) => info,
+            None => {
+                let (width, height) = state
+                    .outputs
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|output| (output.rect.width, output.rect.height))
+                    .unwrap_or((640, 480));
+                DXGK_DISPLAY_INFORMATION {
+                    Width: width as _,
+                    Height: height as _,
+                    Pitch: (width * 4) as _,
+                    ColorFormat: D3DDDIFORMAT::D3DDDIFMT_X8R8G8B8,
+                    PhysicAddress: unsafe { zeroed() },
+                    TargetId: 0,
+                    AcpiId: 0,
+                }
+            },
+        };
 
         self.stop()?;
 
@@ -3636,6 +3758,11 @@ impl Adapter {
         }
     }
 
+    pub fn panel_power(&self) -> Option<&crate::display_power::PanelPower> {
+        let timer = &self.flip_timer.as_ref()?.inner;
+        timer.black.map(|_| &timer.panel)
+    }
+
     pub fn queue_scanout(&self, source: D3DDDI_VIDEO_PRESENT_SOURCE_ID, alloc: &Arc<Allocation>, addr: u64) -> Result<(), NtStatus> {
         trace!("{}", function!());
         let state = check_state!(self)?;
@@ -3655,7 +3782,24 @@ impl Adapter {
         trace!("{}", function!());
         let state = check_state!(self)?;
 
-        check_vidpn_present_path(state.num_scanouts, present_path)
+        check_vidpn_present_path(state.num_scanouts, present_path)?;
+        if state.num_scanouts == 1 {
+            if let Some(turns) = rotation_quarter_turns(present_path.ContentTransformation.Rotation) {
+                self.present_rotation.store(turns, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn path_needs_rotation_blit(&self, caps: &DXGKARG_QUERYVIDPNHWCAPABILITY) -> Result<bool, NtStatus> {
+        let state = check_state!(self)?;
+        if state.num_scanouts != 1 {
+            return Ok(false);
+        }
+        let vidpn = state.queue_handler.dxgk_interface().query_vidpn_interface(caps.hFunctionalVidPn)?;
+        let topology = vidpn.get_topology()?;
+        let path = topology.acquire_path_info_autorelease(caps.SourceId, caps.TargetId)?;
+        Ok(rotation_quarter_turns(path.ContentTransformation.Rotation).is_some_and(|turns| turns != 0))
     }
 
     // This can be mut as per the WDDM threading and synchronization model
@@ -3668,6 +3812,7 @@ impl Adapter {
         }
 
         if commit.Flags.PathPoweredOff() != 0 {
+            if let Some(timer) = &self.flip_timer { timer.inner.panel.path(true); }
             return Ok(());
         }
 
@@ -3686,6 +3831,7 @@ impl Adapter {
         trace!("{}: num paths: {}", function!(), num_paths);
 
         if num_paths == 0 {
+            self.present_rotation.store(0, Ordering::Release);
             return Ok(());
         }
 
@@ -3718,6 +3864,7 @@ impl Adapter {
         debug!("{}: num paths for source {}: {}", function!(), commit.AffectedVidPnSourceId, num_paths_for_source);
 
         let mut targets = SmallVec::new();
+        let mut rotation = 0;
         for path in 0..num_paths_for_source {
             let target = topology.enum_path_targets_from_source(commit.AffectedVidPnSourceId, path).inspect_err(|e|
                 error!("{}: failed to get path target {} for source {}: {:?}", function!(), path, commit.AffectedVidPnSourceId, e)
@@ -3731,11 +3878,22 @@ impl Adapter {
             check_vidpn_present_path(state.num_scanouts, &path_info).inspect_err(|e|
                 error!("{}: invalid path info for source {}, target {}: {:?}", function!(), commit.AffectedVidPnSourceId, target, e)
             )?;
+            if state.num_scanouts == 1 {
+                rotation = rotation_quarter_turns(path_info.ContentTransformation.Rotation).unwrap_or(0);
+            }
 
             targets.push(target);
             let output = state.outputs[target as usize].as_mut().ok_or(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_TARGET)?;
 
-            let Some(current_mode) = output.modes.iter().position(|mode| mode.width == width && mode.height == height) else {
+            let current_mode = output.modes.iter().position(|mode| mode.width == width && mode.height == height)
+                .or_else(|| {
+                    if rotation % 2 == 1 {
+                        output.modes.iter().position(|mode| mode.width == height && mode.height == width)
+                    } else {
+                        None
+                    }
+                });
+            let Some(current_mode) = current_mode else {
                 error!("{}: mode {}x{} does not exist on target {}", function!(), width, height, target);
                 return Err(NtStatus(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE));
             };
@@ -3744,6 +3902,8 @@ impl Adapter {
         }
 
         state.source_target_map[commit.AffectedVidPnSourceId as usize] = targets;
+        if let Some(timer) = &self.flip_timer { timer.inner.panel.path(false); }
+        self.present_rotation.store(rotation, Ordering::Release);
 
         Ok(())
     }
@@ -3903,22 +4063,20 @@ impl Adapter {
             }
 
             if (enum_cofunc_modality.EnumPivotType != D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE::D3DKMDT_EPT_ROTATION) || (enum_cofunc_modality.EnumPivot.VidPnSourceId != path.VidPnSourceId) || (enum_cofunc_modality.EnumPivot.VidPnTargetId != path.VidPnTargetId) {
-                if path.ContentTransformation.Rotation == D3DKMDT_VIDPN_PRESENT_PATH_ROTATION::D3DKMDT_VPPR_UNPINNED {
-                    debug!("{}: updating rotation support for the present path", function!());
-
-                    new_present_path = new_present_path.or(Some(*path));
-                    let content_transformation = &mut new_present_path.as_mut().unwrap().ContentTransformation;
-
-                    content_transformation.RotationSupport = unsafe { zeroed() };
-                    content_transformation.RotationSupport.set_Identity(true as _);
-                    content_transformation.RotationSupport.set_Rotate90(false as _);
-                    content_transformation.RotationSupport.set_Rotate180(false as _);
-                    content_transformation.RotationSupport.set_Rotate270(false as _);
-                    content_transformation.RotationSupport.set_Offset0(true as _);
-                    content_transformation.RotationSupport.set_Offset90(false as _);
-                    content_transformation.RotationSupport.set_Offset180(false as _);
-                    content_transformation.RotationSupport.set_Offset270(false as _);
-                }
+                debug!("{}: updating rotation support for the present path", function!());
+                new_present_path = new_present_path.or(Some(*path));
+                let content_transformation = &mut new_present_path.as_mut().unwrap().ContentTransformation;
+                content_transformation.RotationSupport = unsafe { zeroed() };
+                content_transformation.RotationSupport.set_Identity(true as _);
+                // Rotation state is shared by the adapter, including on pinned paths.
+                let supports_rotation = state.num_scanouts == 1;
+                content_transformation.RotationSupport.set_Rotate90(supports_rotation as _);
+                content_transformation.RotationSupport.set_Rotate180(supports_rotation as _);
+                content_transformation.RotationSupport.set_Rotate270(supports_rotation as _);
+                content_transformation.RotationSupport.set_Offset0(true as _);
+                content_transformation.RotationSupport.set_Offset90(false as _);
+                content_transformation.RotationSupport.set_Offset180(false as _);
+                content_transformation.RotationSupport.set_Offset270(false as _);
             }
 
             if let Some(new_present_path) = new_present_path {

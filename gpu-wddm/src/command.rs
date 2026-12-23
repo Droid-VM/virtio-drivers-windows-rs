@@ -61,7 +61,7 @@ bitflags! {
 /// (kmd-blt-present-plan.md). Built in `Device::present` once both surfaces
 /// have a kernel mapping; executed on the PASSIVE queue handler thread after
 /// dxgkrnl submits the packet, so the destination is no longer being read.
-/// Rectangles are in dst space; src pixel = dst pixel + (dx, dy). Every rect
+/// Rectangles are in destination space. Every rectangle
 /// was bounds-checked against both surfaces when this was built.
 pub struct LocalCopy {
     pub src: Arc<Allocation>,
@@ -74,7 +74,29 @@ pub struct LocalCopy {
     pub swizzle: bool,
     pub dx: i32,
     pub dy: i32,
+    pub rotation: Option<PresentRotation>,
     pub rects: SmallVec<[RECT; 4]>,
+}
+
+#[derive(Clone, Copy)]
+pub struct PresentRotation {
+    pub turns: u32,
+    pub source: RECT,
+    pub destination: RECT,
+}
+
+impl PresentRotation {
+    fn source_pixel(&self, x: i32, y: i32) -> (usize, usize) {
+        let x = x - self.destination.left;
+        let y = y - self.destination.top;
+        let (sx, sy) = match self.turns {
+            1 => (self.source.right - 1 - y, self.source.top + x),
+            2 => (self.source.right - 1 - x, self.source.bottom - 1 - y),
+            3 => (self.source.left + y, self.source.bottom - 1 - x),
+            _ => unreachable!(),
+        };
+        (sx as usize, sy as usize)
+    }
 }
 
 unsafe impl Send for LocalCopy {}
@@ -101,6 +123,26 @@ impl LocalCopy {
     }
 
     pub fn execute(&self) {
+        if let Some(rotation) = self.rotation {
+            for r in &self.rects {
+                for y in r.top..r.bottom {
+                    for x in r.left..r.right {
+                        let (sx, sy) = rotation.source_pixel(x, y);
+                        unsafe {
+                            let src = self.src_base.as_ptr().add(sy * self.src_stride as usize + sx * 4);
+                            let dst = self.dst_base.as_ptr().add(y as usize * self.dst_stride as usize + x as usize * 4);
+                            if self.swizzle {
+                                Self::copy_swizzled(dst, src, 1);
+                            } else {
+                                dst.cast::<u32>().write_unaligned(src.cast::<u32>().read_unaligned());
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         for r in &self.rects {
             let width = (r.right - r.left) as usize;
             let rows = (r.bottom - r.top) as usize;
