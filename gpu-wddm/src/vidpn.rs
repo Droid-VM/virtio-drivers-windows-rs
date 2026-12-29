@@ -1016,19 +1016,30 @@ pub struct FlipTimerContext {
     pub refresh_rates: [u32; 16],
     pub refresh_phases: [AtomicU64; 16],
     pub timer_rate: u8,
-    pub rects: [commands::Rect; 16],
+    /// Protected by `scanout_lock`: commit_vidpn updates the rectangle of a
+    /// scanout while the flip timer sends it, and `flip` copies the whole
+    /// array before using it.
+    pub rects: SpinMutex<[commands::Rect; 16]>,
     pub addrs: [AtomicU64; 16],
     //pub addrs: [(AtomicU64, AtomicPtr<Allocation>); 16],
     pub flipq: [Option<Arc<ArrayQueue<(Weak<Allocation>, u64)>>>; 16],
     pub present_rotation: Arc<AtomicU32>,
     pub vsync_enabled: AtomicBool,
     pub chan: GpuChannel,
+    /// Serializes scanout submissions from the flip DPC with display state
+    /// changes (commit, visibility, disable) issued at PASSIVE.
+    pub scanout_lock: Arc<SpinMutex<()>>,
 }
 
 unsafe impl Send for FlipTimerContext {}
 
 impl FlipTimerContext {
     fn flip(&self) {
+        // The timer callback runs at DISPATCH_LEVEL. Holding `scanout_lock`
+        // keeps a concurrent commit_vidpn/visibility change from changing the
+        // scanout rectangles or clearing the queue while it is being consumed.
+        let _scanout_guard = self.scanout_lock.lock();
+        let rects = *self.rects.lock();
         let mut scanouts = [None; 16];
         let mut scanout_sent = false;
 
@@ -1053,7 +1064,7 @@ impl FlipTimerContext {
             if let (0, Some(black)) = (i, self.black) {
                 if self.panel.blank() {
                     if !self.blank_sent.load(Ordering::Acquire) {
-                        let rect = self.rects[0];
+                        let rect = rects[0];
                         if self.chan.set_scanout(rect, 0, black).is_ok() {
                             scanout_sent = true;
                             if self.chan.resource_flush(black, rect).is_ok() {
@@ -1095,7 +1106,7 @@ impl FlipTimerContext {
                     };
 
                     //let _ = wdk::wdm::ke_delay_execution_thread(wdk::wdm::NtTime::relative_ms(10));
-                    let _ = self.chan.resource_flush(res_id, self.rects[i]).inspect_err(|e|
+                    let _ = self.chan.resource_flush(res_id, rects[i]).inspect_err(|e|
                         error!("{}: failed to flush resource: {:?}", function!(), e)
                     );
                 }
@@ -1135,7 +1146,7 @@ impl FlipTimerContext {
             match alloc.resource() {
                 VirtioResource::Sysmem { .. } => {}
                 VirtioResource::_3D { .. } => {
-                    let _ = self.chan.set_scanout(self.rects[i], i as u32, res_id).inspect_err(|e|
+                    let _ = self.chan.set_scanout(rects[i], i as u32, res_id).inspect_err(|e|
                         error!("{}: failed to set scanout: {:?}", function!(), e)
                     );
                 },
@@ -1148,13 +1159,13 @@ impl FlipTimerContext {
                     // WDDM describes the desktop angle counterclockwise. Android's
                     // clockwise buffer transform of the same magnitude straightens it.
                     let rotation = self.present_rotation.load(Ordering::Acquire);
-                    let _ = self.chan.set_scanout_blob(self.rects[i], i as u32, res_id, info, rotation).inspect_err(|e|
+                    let _ = self.chan.set_scanout_blob(rects[i], i as u32, res_id, info, rotation).inspect_err(|e|
                         error!("{}: failed to set scanout: {:?}", function!(), e)
                     );
                 },
             }
 
-            let _ = self.chan.resource_flush(res_id, self.rects[i]).inspect_err(|e|
+            let _ = self.chan.resource_flush(res_id, rects[i]).inspect_err(|e|
                 error!("{}: failed to flush resource: {:?}", function!(), e)
             );
 
@@ -1464,6 +1475,12 @@ pub struct VidPnOutput {
     pub modes: Vec<MonitorMode>,
     pub flipq: Arc<ArrayQueue<(Weak<Allocation>, u64)>>,
     pub cursor: SpinMutex<Option<Cursor>>,
+    /// Whether dxgkrnl currently has this source on screen. A remote desktop
+    /// session or a monitor switch clears it; the last address is kept so the
+    /// scanout can be re-armed when the console comes back, because Windows does
+    /// not necessarily send another SetVidPnSourceAddress.
+    pub visible: AtomicBool,
+    pub last_scanout: SpinMutex<Option<(Weak<Allocation>, u64)>>,
     // pub framebuffer: Option<(NonZero<u32>, Box<[u8]>)>, // res_id, buf
 }
 
@@ -1510,6 +1527,8 @@ impl VidPnOutput {
             modes,
             flipq,
             cursor,
+            visible: AtomicBool::new(true),
+            last_scanout: SpinMutex::new(None),
         }
     }
 

@@ -61,9 +61,12 @@ mod virgl;
 mod vidpn;
 mod display_power;
 
+mod irql;
+
 mod process;
 mod bringup;
 mod boot_pool;
+
 mod guest_backing;
 
 // TODO: update tag to invalid for all tagged structs on drop
@@ -1086,8 +1089,16 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
                 return STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER.to_u32();
             }
 
+            // The channel can be gone mid-reset (TDR / display switch); a paging
+            // operation arriving then must not panic the driver. Tell dxgkrnl to
+            // retry once the adapter has been restarted. Check the channel before
+            // advancing pDmaBuffer: an early return must not leave the caller's
+            // buffer pointer advanced past bytes it never filled.
+            let Some(chan) = gpu.queue_channel() else {
+                error!("{}: channel not available during map-aperture (resetting?)", function!());
+                return STATUS::SUCCESS.to_u32();  /* no-op: VIDMM rejects REINITIALIZATION_NEEDED (0x10E) */
+            };
             build_paging_buffer.pDmaBuffer = unsafe { build_paging_buffer.pDmaBuffer.byte_add(needed) };
-            let chan = gpu.queue_channel().unwrap();
             let (detach_dma, attach_dma) = dmabuf.split_at_mut(detach_len);
             let detach = Command::detach_backing(&chan, res_id, detach_dma);
             let attach = Command::attach_backing(&chan, res_id, mdl, page_offset, n_pages, attach_dma);
@@ -1124,8 +1135,12 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
                 return STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER.to_u32();
             }
 
+            let Some(chan) = gpu.queue_channel() else {
+                error!("{}: channel not available during detach (resetting?)", function!());
+                return STATUS::SUCCESS.to_u32();  /* no-op: VIDMM rejects REINITIALIZATION_NEEDED (0x10E) */
+            };
             build_paging_buffer.pDmaBuffer = unsafe { build_paging_buffer.pDmaBuffer.byte_add(needed) };
-            let cmd = Command::detach_backing(&gpu.queue_channel().unwrap(), res_id, dmabuf);
+            let cmd = Command::detach_backing(&chan, res_id, dmabuf);
 
             trace!("{} ({:?}): writing {:?} to {:?} (resource {})", function!(), build_paging_buffer.Operation, cmd, build_paging_buffer.pDmaBufferPrivateData, res_id);
 
@@ -1133,7 +1148,7 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
                 dma_priv.commands.push(cmd);
             } else {
                 build_paging_buffer.pDmaBuffer = dmabuf.as_ptr() as _;
-                if let Err(e) = gpu.queue_channel().unwrap().submit_command_sync(&cmd) {
+                if let Err(e) = chan.submit_command_sync(&cmd) {
                     error!("{} ({:?}): failed to submit: {:?}", function!(), build_paging_buffer.Operation, e);
                 }
             }
@@ -1247,8 +1262,12 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
                         return STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER.to_u32();
                     }
 
+                    let Some(chan) = gpu.queue_channel() else {
+                        error!("{}: channel not available during attach (resetting?)", function!());
+                        return STATUS::SUCCESS.to_u32();  /* no-op: VIDMM rejects REINITIALIZATION_NEEDED (0x10E) */
+                    };
                     build_paging_buffer.pDmaBuffer = unsafe { build_paging_buffer.pDmaBuffer.byte_add(needed) };
-                    let Some(cmd) = Command::attach_backing_virtual(&gpu.queue_channel().unwrap(), &alloc, dmabuf) else {
+                    let Some(cmd) = Command::attach_backing_virtual(&chan, &alloc, dmabuf) else {
                         error!("{}: failed to attach backing for {:?}", function!(), alloc);
                         return STATUS::INVALID_PARAMETER.to_u32();
                     };
@@ -1634,33 +1653,44 @@ unsafe extern "C" fn enum_vidpn_cofunc_modality(adapter: HANDLE, enum_cofunc_mod
 }
 
 unsafe extern "C" fn set_vidpn_source_visibility(adapter: HANDLE, set_vidpn_source_visibility: *const DXGKARG_SETVIDPNSOURCEVISIBILITY) -> NTSTATUS {
+    trace!("{}", function!());
+
     let gpu = check_handle!(adapter: Adapter);
-    let visibility = check_arg!(set_vidpn_source_visibility);
+    let arg = check_arg!(set_vidpn_source_visibility);
+    let visible = arg.Visible != 0;
+
+    // Two independent pieces of state follow visibility: PanelPower owns the
+    // black-scanout intent for the flip timer, while VidPnOutput.visible and
+    // last_scanout make sure hiding stops the host scanout and showing it again
+    // re-arms the last address without waiting for another Address DDI.
     if let Some(panel) = gpu.panel_power() {
-        panel.visible(visibility.VidPnSourceId, visibility.Visible != 0);
+        panel.visible(arg.VidPnSourceId, visible);
     }
+    if let Err(status) = gpu.set_scanout_visible(arg.VidPnSourceId, visible) {
+        warn!("{}: failed to update scanout visibility for {}: {:?}", function!(), arg.VidPnSourceId, status);
+    }
+
     STATUS::SUCCESS.to_u32()
 }
 
 unsafe extern "C" fn set_vidpn_source_address(adapter: HANDLE, set_vidpn_source_address: *const DXGKARG_SETVIDPNSOURCEADDRESS) -> NTSTATUS {
-    trace!("{}", function!());
+    // Runs at DIRQL when the adapter advertises FlipOnVSyncMmIo /
+    // FlipImmediateMmIo. Everything below must be lock-free, allocation-free
+    // and log-free: only validate the handle and enqueue the request for the
+    // adapter DPC, which does the actual scanout work at DISPATCH.
+    let Some(gpu) = <Adapter as TaggedExt>::from_handle_silent(adapter) else {
+        return STATUS::INVALID_PARAMETER.to_u32();
+    };
+    if set_vidpn_source_address.is_null() {
+        return STATUS::INVALID_PARAMETER.to_u32();
+    }
+    let arg = unsafe { &*set_vidpn_source_address };
+    let addr = unsafe { arg.PrimaryAddress.QuadPart } as u64;
 
-    let gpu = check_handle!(adapter: Adapter);
-    let set_vidpn_source_address = check_arg!(set_vidpn_source_address);
-    let alloc = check_handle_arc!(set_vidpn_source_address.hAllocation: Allocation);
-    let source = set_vidpn_source_address.VidPnSourceId;
-    let seg = set_vidpn_source_address.PrimarySegment;
-    let addr = unsafe { set_vidpn_source_address.PrimaryAddress.QuadPart } as u64;
-
-    //warn!("{}: queue scanout {}: alloc id {:?} / phys {}:{}, strong: {}, weak: {}", function!(), source, alloc.id(), seg, addr, Arc::strong_count(&alloc), Arc::weak_count(&alloc));
-
-    match gpu.queue_scanout(source, &alloc, addr) {
-        Ok(()) => STATUS::SUCCESS,
-        Err(e) => {
-            error!("{}: failed to queue scanout: {:?}", function!(), e);
-            e.0
-        },
-    }.to_u32()
+    match gpu.queue_scanout_from_dirql(arg.VidPnSourceId, arg.hAllocation, addr) {
+        Ok(()) => STATUS::SUCCESS.to_u32(),
+        Err(status) => status.to_u32(),
+    }
 }
 
 unsafe extern "C" fn commit_vidpn(adapter: HANDLE, commit_vidpn: *const DXGKARG_COMMITVIDPN) -> NTSTATUS {

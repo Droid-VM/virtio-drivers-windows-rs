@@ -4,6 +4,7 @@
 use core::{
     ptr::NonNull,
     ffi::c_void,
+    mem::ManuallyDrop,
     marker::{
         PhantomData,
         PhantomPinned,
@@ -15,7 +16,7 @@ use core::{
 
 use alloc::{
     boxed::Box,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use bitflags::bitflags;
@@ -169,6 +170,22 @@ pub trait TaggedExt: Tagged + Sized {
         }
 
         Some(val)
+    }
+
+    /// Create a `Weak` from an Arc handle without logging or changing the
+    /// strong count. Used by the DIRQL path of DxgkDdiSetVidPnSourceAddress:
+    /// DIRQL must not run destructors or allocate, so the scanout address is
+    /// only stored as a weak reference and resolved later in the DPC.
+    fn from_arc_handle_weak_silent(handle: *mut c_void) -> Option<Weak<Self>> {
+        if handle.is_null() || !Self::valid_handle(handle as *const c_void) {
+            return None;
+        }
+
+        // `from_raw` normally takes ownership of one strong reference. The
+        // caller (dxgkrnl) keeps the handle alive for the duration of the DDI,
+        // and `ManuallyDrop` prevents an unbalanced decrement on return.
+        let arc = ManuallyDrop::new(unsafe { Arc::from_raw(handle as *const Self) });
+        Some(Arc::downgrade(&arc))
     }
 
     fn from_arc_handle_owned(handle: *mut c_void) -> Option<Arc<Self>> {
