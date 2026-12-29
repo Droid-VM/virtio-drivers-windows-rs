@@ -48,7 +48,10 @@ use pin_init::*;
 use zerocopy::*;
 use smallvec::*;
 use spin::{Mutex as SpinMutex, RwLock};
+use spin::mutex::SpinMutex as IrqlSpinMutex;
 use hashbrown::*;
+use crossbeam::queue::ArrayQueue;
+use crate::irql::DispatchIrql;
 
 use tagged::*;
 use wdk::{
@@ -106,6 +109,16 @@ use crate::{
 };
 
 const PAGE_SIZE: usize = wdk::wdm::PAGE_SIZE as usize;
+
+/// TDR / reset forensics.  `StaleAllocationDestroyed` counts allocations
+/// destroyed after their channel died (should stay a small number: dxgkrnl
+/// only tears the pre-reset set down once), `TDR_COUNT` numbers the resets so
+/// a log excerpt can be attributed to one, and `LAST_SUBMIT_GENERATION` lets
+/// `submit_command` announce the first submission on every new channel - that
+/// first submit is where a host-side reset gap shows up as a fence that never
+/// completes.
+static TDR_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LAST_SUBMIT_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
 #[macro_export]
 macro_rules! function {
@@ -1190,6 +1203,25 @@ fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
     }
 }
 
+/// Display state that survives a TDR restart.  See `Adapter::take_display_snapshot`.
+struct DisplaySnapshot {
+    num_scanouts: u8,
+    supported_capsets: CapsetMask,
+    capset_info: [(CapsetInfo, RwLock<Option<Box<[u8]>>>); 64],
+    outputs: [Option<VidPnOutput>; 16],
+    source_target_map: [SmallVec<[D3DDDI_VIDEO_PRESENT_TARGET_ID; 16]>; 16],
+    system_display_info: Option<DXGK_DISPLAY_INFORMATION>,
+    present_rotation: u32,
+}
+
+/// A scanout request captured from DxgkDdiSetVidPnSourceAddress at DIRQL.
+/// The entry only holds a `Weak` so dropping an evicted entry at DIRQL never
+/// runs `Allocation`'s destructor; resolving it happens in the adapter DPC.
+enum PendingScanout {
+    Set { source: u32, alloc: Weak<Allocation>, addr: u64 },
+    Disable { source: u32 },
+}
+
 #[repr(C)]
 #[derive(Tagged)]
 #[tagged(VIRTIO_GPU_ADAPTER_TAG)]
@@ -1200,8 +1232,19 @@ pub struct Adapter {
     state: InitOption<AdapterState>,
     flip_timer: Option<FlipTimer>,
     pub(crate) present_rotation: Arc<AtomicU32>,
+    /// Serializes flip-timer submissions with display state changes.
+    scanout_lock: Arc<IrqlSpinMutex<()>>,
+    /// Scanout requests handed off from DIRQL. Drained by the adapter DPC.
+    pending_scanouts: Arc<ArrayQueue<PendingScanout>>,
+    /// Entries evicted by a full `pending_scanouts`. Dropped in the DPC, never
+    /// at DIRQL.
+    pending_scanout_drops: Arc<ArrayQueue<PendingScanout>>,
 
     thermal_worker: Option<ThermalWorker>,
+    /// Display state captured in `reset_from_timeout`, consumed by
+    /// `restart_from_timeout`. `reset` drops `state`, so the snapshot has to
+    /// live on the adapter for the gap between the two callbacks.
+    pending_display: Option<Box<DisplaySnapshot>>,
     /// Callback data needed to rebuild the transport after a TDR reset.
     start_info: Option<DXGK_START_INFO>,
     start_interface: Option<DXGKRNL_INTERFACE>,
@@ -1319,8 +1362,12 @@ impl Adapter {
             state <- InitOption::none(),
             flip_timer: None,
             present_rotation: Arc::try_new(AtomicU32::new(0))?,
+            scanout_lock: Arc::try_new(IrqlSpinMutex::new(()))?,
+            pending_scanouts: Arc::try_new(ArrayQueue::new(64))?,
+            pending_scanout_drops: Arc::try_new(ArrayQueue::new(64))?,
 
             thermal_worker: None,
+            pending_display: None,
             start_info: None,
             start_interface: None,
             interrupts_enabled: AtomicBool::new(false),
@@ -1434,6 +1481,63 @@ impl Adapter {
         interface: DXGKRNL_INTERFACE,
         pnp_start: bool,
     ) -> Result<u8, NtStatus> {
+        self.start_impl(start_info, interface, pnp_start, None)
+    }
+
+    /// Everything a TDR restart must keep: the OS owns the VidPn, and
+    /// re-querying it (`GET_CAPSET_INFO`, `GET_DISPLAY_INFO`, `GET_EDID` per
+    /// scanout) costs several blocking control-queue round-trips that the TDR
+    /// recovery deadline cannot afford - especially when the host is the thing
+    /// that stopped answering. `VidPnOutput` is CPU-side state only, so it can
+    /// be reused as-is; the per-scanout cursors do own host framebuffers on the
+    /// old channel and are dropped before the snapshot is taken.
+    fn empty_capset_info() -> [(CapsetInfo, RwLock<Option<Box<[u8]>>>); 64] {
+        core::array::from_fn(|_| (CapsetInfo::default(), RwLock::new(None)))
+    }
+
+    fn take_display_snapshot(&mut self) -> Option<Box<DisplaySnapshot>> {
+        let present_rotation = self.present_rotation.load(Ordering::Acquire);
+        let state = self.state.as_mut()?;
+
+        for output in state.outputs.iter_mut().flatten() {
+            // Cursors cache a Framebuffer created on the old channel.
+            *output.cursor.lock() = None;
+            // Flip queues reference allocations that the reset is about to
+            // invalidate; drop them instead of presenting stale addresses.
+            while output.flipq.pop().is_some() {}
+            // The remembered scanout address belongs to the old channel too:
+            // forget it so a later re-arm cannot present a stale allocation.
+            *output.last_scanout.lock() = None;
+            // dxgkrnl still owns the display across a restart. Force the
+            // source visible so a display hidden by a remote session or a
+            // monitor switch is re-armed instead of staying dark.
+            output.visible.store(true, Ordering::Release);
+        }
+
+        // Build the snapshot in place. `DisplaySnapshot` contains multi-kB
+        // arrays; constructing it as a temporary on the kernel stack risks
+        // overflowing the small DPC-adjacent stack during a TDR.
+        let mut slot = Box::<DisplaySnapshot>::try_new_uninit().ok()?;
+        let ptr = slot.as_mut_ptr();
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).num_scanouts).write(state.num_scanouts);
+            core::ptr::addr_of_mut!((*ptr).supported_capsets).write(state.supported_capsets);
+            core::ptr::addr_of_mut!((*ptr).capset_info).write(core::mem::replace(&mut state.capset_info, Self::empty_capset_info()));
+            core::ptr::addr_of_mut!((*ptr).outputs).write(core::mem::replace(&mut state.outputs, [const { None }; 16]));
+            core::ptr::addr_of_mut!((*ptr).source_target_map).write(core::mem::replace(&mut state.source_target_map, core::array::from_fn(|_| SmallVec::new())));
+            core::ptr::addr_of_mut!((*ptr).system_display_info).write(state.system_display_info.take());
+            core::ptr::addr_of_mut!((*ptr).present_rotation).write(present_rotation);
+            Some(slot.assume_init())
+        }
+    }
+
+    fn start_impl(
+        &mut self,
+        start_info: &DXGK_START_INFO,
+        interface: DXGKRNL_INTERFACE,
+        pnp_start: bool,
+        reuse: Option<Box<DisplaySnapshot>>,
+    ) -> Result<u8, NtStatus> {
         crate::bringup::record("StartStage", 1);
         trace!("{}", function!());
 
@@ -1536,13 +1640,29 @@ impl Adapter {
 
         crate::bringup::record("StartStage", 7);
 
+        // A restart reuses the display configuration dxgkrnl already owns.
+        let reuse_display = reuse.is_some();
+        // Resolve up front: `init!` takes its field expressions by value.
+        let reuse_scanouts = reuse.as_ref().map(|snapshot| snapshot.num_scanouts).unwrap_or(num_scanouts);
+        let reuse_capsets = reuse.as_ref().map(|snapshot| snapshot.supported_capsets).unwrap_or_default();
+
+        // Restore the panel rotation before the flip timer starts reading it.
+        // A full start begins with the panel unrotated.
+        if let Some(snapshot) = reuse.as_ref() {
+            self.present_rotation.store(snapshot.present_rotation, Ordering::Release);
+        } else {
+            self.present_rotation.store(0, Ordering::Release);
+        }
+        // Any request left by the old channel is stale; discard it at PASSIVE.
+        self.clear_pending_scanouts();
+
         self.state.write_init(init!(AdapterState {
             luid,
-            num_scanouts,
+            num_scanouts: reuse_scanouts,
             is_vga,
             is_msi,
             negotiated_features,
-            supported_capsets: CapsetMask::default(),
+            supported_capsets: reuse_capsets,
             capset_info <- init_array_from_fn(|_| (CapsetInfo::default(), RwLock::new(None))),
             queue_handler <- QueueHandler::new(pci_transport, pci_root.configuration_access, *negotiated_features, shmem),
             max_simultaneously_running_commands <- init_array_from_fn(|_| AtomicU32::new(0)),
@@ -1555,180 +1675,246 @@ impl Adapter {
         }? NtStatus))?;
 
         self.interrupts_enabled.store(true, Ordering::Release);
-        let state = self.state.as_mut().unwrap();
-        crate::bringup::record("StartStage", 8);
-        state.queue_handler.start_handler_thread()?;
+        {
+            let state = self.state.as_mut().unwrap();
+            if let Some(snapshot) = reuse {
+                state.supported_capsets = snapshot.supported_capsets;
+                state.capset_info = snapshot.capset_info;
+                state.outputs = snapshot.outputs;
+                state.source_target_map = snapshot.source_target_map;
+                state.system_display_info = snapshot.system_display_info;
+            }
+            crate::bringup::record("StartStage", 8);
+            state.queue_handler.start_handler_thread()?;
+        }
         crate::bringup::record("StartStage", 9);
+
+        if reuse_display {
+            crate::bringup::record("TdrRestartMode", 2);
+            let scanouts = self.restore_display_after_restart()?;
+            let generation = self.state.as_ref()
+                .map(|state| state.queue_handler.channel().generation())
+                .unwrap_or(0);
+            info!(
+                "{}: restarted on channel generation {} without re-enumerating the display ({} scanouts)",
+                function!(), generation, scanouts
+            );
+            return Ok(scanouts);
+        }
+
+        // Full start: enumerate capsets and each scanout exactly as before.
+        {
+            let state = self.state.as_mut().unwrap();
+            let chan = state.queue_handler.channel();
+
+            let (supported_capsets, capset_info) = chan.get_capset_infos(num_capsets)?;
+            crate::bringup::record("StartStage", 10);
+
+            state.supported_capsets = supported_capsets;
+            state.capset_info = capset_info.map(|i| (i, RwLock::new(None)));
+
+            let display_modes = chan.get_display_info()?;
+            crate::bringup::record("StartStage", 11);
+
+            for scanout in 0..(num_scanouts as usize) {
+                let edid = chan.get_edid(scanout as _)?;
+                let _ = map_virtio_error!(edid.preferred_resolution())?;
+
+                let info = VidPnOutput::new(display_modes[scanout], edid);
+                debug!("scanout {}: {:?}", scanout, info);
+                for (i, mode) in info.modes.iter().enumerate() {
+                    debug!("mode {}: {:?}", i, mode);
+                }
+                state.outputs[scanout] = Some(info);
+            }
+
+            state.empty_cursor = Some(Cursor::try_new(&chan, 64, 64, 0, 0, 0, 0)?);
+            crate::bringup::record("StartStage", 12);
+        }
+
+        self.start_display_tail(pnp_start, false)
+    }
+
+    /// Restart tail: rebuild only the host objects that died with the old
+    /// channel (cursor + flip timer + thermal worker). The display configuration
+    /// itself comes from the snapshot and must not be re-queried - those are
+    /// blocking control-queue round-trips, and the host is often the thing that
+    /// stalled.
+    fn restore_display_after_restart(&mut self) -> Result<u8, NtStatus> {
+        let state = self.state.as_mut().ok_or(NtStatus(STATUS::REINITIALIZATION_NEEDED))?;
         let chan = state.queue_handler.channel();
 
-        let (supported_capsets, capset_info) = chan.get_capset_infos(num_capsets)?;
-        crate::bringup::record("StartStage", 10);
+        // Best effort: a cursor is not worth failing the TDR recovery over.
+        match Cursor::try_new(&chan, 64, 64, 0, 0, 0, 0) {
+            Ok(cursor) => state.empty_cursor = Some(cursor),
+            Err(status) => {
+                warn!("{}: cursor recreation failed: {:?}", function!(), status);
+                state.empty_cursor = None;
+            },
+        }
 
-        state.supported_capsets = supported_capsets;
-        state.capset_info = capset_info.map(|i| (i, RwLock::new(None)));
+        self.start_display_tail(false, true)
+    }
 
-        let display_modes = chan.get_display_info()?;
-        crate::bringup::record("StartStage", 11);
+    /// Common tail of normal start and TDR restart: blank framebuffer, flip
+    /// timer, thermal worker, and (for a normal PnP start) the POST display
+    /// handoff. Keeping this in one place guarantees a restarted adapter
+    /// cannot silently lose the thermal worker or the flip timer.
+    fn start_display_tail(&mut self, pnp_start: bool, reuse_display: bool) -> Result<u8, NtStatus> {
+        let present_rotation = self.present_rotation.clone();
+        let scanout_lock = self.scanout_lock.clone();
 
-        let mut rects = [commands::Rect { width: 0, height: 0, x: 0, y: 0}; 16];
-        let mut flipq = [const { None }; 16];
-        let addrs = [const { AtomicU64::new(0) }; 16];
-        let vsync_enabled = AtomicBool::new(false);
-        let mut refresh_rates = [0u32; 16];
-        //let addrs = [const { (AtomicU64::new(0), AtomicPtr::new(null_mut())) }; 16];
+        let (flip_timer, drm_size, num_scanouts) = {
+            let state = self.state.as_mut().ok_or(NtStatus(STATUS::REINITIALIZATION_NEEDED))?;
+            let chan = state.queue_handler.channel();
+            let num_scanouts = state.num_scanouts;
 
-        for scanout in 0..(num_scanouts as usize) {
-            let edid = chan.get_edid(scanout as _)?;
-            let _ = map_virtio_error!(edid.preferred_resolution())?;
+            let mut rects = [commands::Rect { width: 0, height: 0, x: 0, y: 0 }; 16];
+            let mut flipq = [const { None }; 16];
+            let mut refresh_rates = [0u32; 16];
 
-            let info = VidPnOutput::new(display_modes[scanout], edid);
-            refresh_rates[scanout] = info.modes[0].refresh_rate;
-
-            debug!("scanout {}: {:?}", scanout, info);
-            for (i, mode) in info.modes.iter().enumerate() {
-                debug!("mode {}: {:?}", i, mode);
+            for scanout in 0..(num_scanouts as usize).min(16) {
+                let Some(output) = state.outputs[scanout].as_ref() else { continue };
+                rects[scanout] = output.rect;
+                flipq[scanout] = Some(output.flipq.clone());
+                refresh_rates[scanout] = output.modes.first().map(|mode| mode.refresh_rate).unwrap_or(60);
             }
-            rects[scanout] = info.rect;
-            flipq[scanout] = Some(info.flipq.clone());
-            state.outputs[scanout] = Some(info);
-        }
 
-        state.empty_cursor = Some(Cursor::try_new(&chan, 64, 64, 0, 0, 0, 0)?);
-        crate::bringup::record("StartStage", 12);
+            // Allocate only at PASSIVE_LEVEL. Keep backing pages with device state
+            // through queue reset. A failed optional allocation must not block boot.
+            let r = rects[0];
+            if num_scanouts == 1 && r.width != 0 && r.height != 0
+                && u64::from(r.width) * u64::from(r.height) <= 4096 * 2160 {
+                state.blank_framebuffer = crate::vidpn::Framebuffer::try_new(
+                    &chan, r.width, r.height, commands::Format::B8G8R8X8UNORM
+                ).inspect_err(|e| warn!("blank framebuffer unavailable: {:?}", e)).ok();
+            }
+            let flip_timer = FlipTimer::try_new(FlipTimerContext {
+                panel: Default::default(),
+                black: state.blank_framebuffer.as_ref().map(|fb| fb.id),
+                blank_sent: AtomicBool::new(false),
 
-        // TODO: allocate Framebuffer for this
-        //if state.system_display_info.is_none() {
-        //    state.system_display_info = Some(DXGK_DISPLAY_INFORMATION {
-        //        Width: rects[0].width as _,
-        //        Height: rects[0].height as _,
-        //        Pitch: (rects[0].width * 4) as _,
-        //        ColorFormat: D3DDDIFORMAT::D3DDDIFMT_X8R8G8B8,
-        //        PhysicAddress: 0,
-        //        TargetId: 0,
-        //        AcpiId: 0,
-        //    });
-        //}
+                timer_rate: refresh_rates.iter().copied().max().unwrap_or(60).max(1) as u8,
+                refresh_rates,
+                refresh_phases: [const { AtomicU64::new(0) }; 16],
+                rects: IrqlSpinMutex::new(rects),
+                addrs: [const { AtomicU64::new(0) }; 16],
+                flipq,
+                present_rotation,
+                vsync_enabled: AtomicBool::new(false),
+                scanout_lock,
+                chan,
+            }).inspect_err(|e|
+                error!("{}: failed to create flip timer: {:?}", function!(), e)
+            )?;
 
-        // DEBUG => false
-        //if false {
-        if true {
+            flip_timer.start().inspect_err(|e|
+                error!("{}: failed to start flip timer: {:?}", function!(), e)
+            )?;
 
-        // Allocate only at PASSIVE_LEVEL. Keep backing pages with device state
-        // through queue reset. A failed optional allocation must not block boot.
-        let r = rects[0];
-        if num_scanouts == 1 && r.width != 0 && r.height != 0
-            && u64::from(r.width) * u64::from(r.height) <= 4096 * 2160 {
-            state.blank_framebuffer = crate::vidpn::Framebuffer::try_new(
-                &chan, r.width, r.height, commands::Format::B8G8R8X8UNORM
-            ).inspect_err(|e| warn!("blank framebuffer unavailable: {:?}", e)).ok();
-        }
-        let flip_timer = FlipTimer::try_new(FlipTimerContext {
-            panel: Default::default(),
-            black: state.blank_framebuffer.as_ref().map(|fb| fb.id),
-            blank_sent: AtomicBool::new(false),
-
-            timer_rate: refresh_rates.iter().copied().max().unwrap_or(60).max(1) as u8,
-            refresh_rates,
-            refresh_phases: [const { AtomicU64::new(0) }; 16],
-            rects,
-            addrs,
-            flipq,
-            present_rotation: self.present_rotation.clone(),
-            vsync_enabled,
-            chan,
-        }).inspect_err(|e|
-            error!("{}: failed to create flip timer: {:?}", function!(), e)
-        )?;
-
-        flip_timer.start().inspect_err(|e|
-            error!("{}: failed to start flip timer: {:?}", function!(), e)
-        )?;
+            let drm_size = state.capset_info[CapsetId::Drm as usize].0.size;
+            (flip_timer, drm_size, num_scanouts)
+        };
 
         self.flip_timer = Some(flip_timer);
-
-        let drm_size = state.capset_info[CapsetId::Drm as usize].0.size;
-        if drm_size >= size_of::<HostThermalCaps>() as u32 {
-            self.thermal_worker = ThermalWorker::start(state.queue_handler.chan.clone(), drm_size);
-        }
+        self.start_thermal_worker(drm_size);
 
         // A UEFI boot display can belong to a non-VGA PCI adapter. Query it
         // during PnP start, when the operating system permits this callback.
         if pnp_start {
-            match state.queue_handler.dxgk_interface().acquire_post_display_ownership() {
-                Ok(info) => {
-                    crate::bringup::record("PostDisplayAcquireStatus", STATUS::SUCCESS.to_u32());
-                    crate::bringup::record("PostDisplayWidth", info.Width);
-                    if info.Width != 0 {
-                        state.system_display_info = Some(info);
-                    }
-                },
-                Err(error) => {
-                    crate::bringup::record("PostDisplayAcquireStatus", error.0.to_u32());
-                    warn!("{}: no POST display information: {:?}", function!(), error);
-                },
+            if let Some(state) = self.state.as_mut() {
+                match state.queue_handler.dxgk_interface().acquire_post_display_ownership() {
+                    Ok(info) => {
+                        crate::bringup::record("PostDisplayAcquireStatus", STATUS::SUCCESS.to_u32());
+                        crate::bringup::record("PostDisplayWidth", info.Width);
+                        if info.Width != 0 {
+                            state.system_display_info = Some(info);
+                        }
+                    },
+                    Err(error) => {
+                        crate::bringup::record("PostDisplayAcquireStatus", error.0.to_u32());
+                        warn!("{}: no POST display information: {:?}", function!(), error);
+                    },
+                }
             }
         }
 
-        // Synthesize the POST display description when the OS does not hand one
-        // over. A non-VGA PCI adapter never receives DxgkCbAcquirePostDisplayOwnership
-        // information while the Basic Display adapter owns the boot framebuffer, and
-        // an empty description keeps that adapter alive as a second monitor. Reporting
-        // the mode we are actually scanning out lets dxgkrnl retire it.
-        if num_scanouts != 0 && state.system_display_info.is_none() {
-            let (width, height) = state
-                .outputs
-                .iter()
-                .flatten()
-                .next()
-                .map(|output| (output.rect.width.max(640), output.rect.height.max(480)))
-                .unwrap_or((1024, 768));
-            state.system_display_info = Some(DXGK_DISPLAY_INFORMATION {
-                Width: width,
-                Height: height,
-                Pitch: width * 4,
-                ColorFormat: D3DDDIFORMAT::D3DDDIFMT_X8R8G8B8,
-                PhysicAddress: unsafe { zeroed() },
-                TargetId: 0,
-                AcpiId: 0,
-            });
-            crate::bringup::record("PostDisplaySynthesized", 1);
-        }
+        if !reuse_display {
+            if let Some(state) = self.state.as_mut() {
+                // Synthesize the POST display description when the OS does not hand one
+                // over. A non-VGA PCI adapter never receives DxgkCbAcquirePostDisplayOwnership
+                // information while the Basic Display adapter owns the boot framebuffer, and
+                // an empty description keeps that adapter alive as a second monitor. Reporting
+                // the mode we are actually scanning out lets dxgkrnl retire it.
+                if num_scanouts != 0 && state.system_display_info.is_none() {
+                    let (width, height) = state
+                        .outputs
+                        .iter()
+                        .flatten()
+                        .next()
+                        .map(|output| (output.rect.width.max(640), output.rect.height.max(480)))
+                        .unwrap_or((1024, 768));
+                    state.system_display_info = Some(DXGK_DISPLAY_INFORMATION {
+                        Width: width,
+                        Height: height,
+                        Pitch: width * 4,
+                        ColorFormat: D3DDDIFORMAT::D3DDDIFMT_X8R8G8B8,
+                        PhysicAddress: unsafe { zeroed() },
+                        TargetId: 0,
+                        AcpiId: 0,
+                    });
+                    crate::bringup::record("PostDisplaySynthesized", 1);
+                }
 
-        // A non-VGA adapter has to own the scanout itself. Keep a driver-created
-        // framebuffer on screen until the first real primary allocation is set;
-        // without it dxgkrnl sees a stalled display path and reports Code 43.
-        if !state.is_vga && num_scanouts != 0 {
-            let (width, height) = state
-                .system_display_info
-                .map(|info| (info.Width.max(640), info.Height.max(480)))
-                .unwrap_or((1024, 768));
-            let boot_chan = state.queue_handler.channel();
-            match crate::vidpn::Framebuffer::try_new(&boot_chan, width, height, commands::Format::B8G8R8A8UNORM) {
-                Ok(framebuffer) => {
-                    let rect = commands::Rect { x: 0, y: 0, width, height };
-                    match boot_chan.set_scanout(rect, 0, framebuffer.id) {
-                        Ok(()) => {
-                            boot_chan.kick();
-                            crate::bringup::record("BootFramebufferScanout", 1);
-                            state.boot_framebuffer = Some(framebuffer);
+                // A non-VGA adapter has to own the scanout itself. Keep a driver-created
+                // framebuffer on screen until the first real primary allocation is set;
+                // without it dxgkrnl sees a stalled display path and reports Code 43.
+                if !state.is_vga && num_scanouts != 0 {
+                    let (width, height) = state
+                        .system_display_info
+                        .map(|info| (info.Width.max(640), info.Height.max(480)))
+                        .unwrap_or((1024, 768));
+                    let boot_chan = state.queue_handler.channel();
+                    match crate::vidpn::Framebuffer::try_new(&boot_chan, width, height, commands::Format::B8G8R8A8UNORM) {
+                        Ok(framebuffer) => {
+                            let rect = commands::Rect { x: 0, y: 0, width, height };
+                            match boot_chan.set_scanout(rect, 0, framebuffer.id) {
+                                Ok(()) => {
+                                    boot_chan.kick();
+                                    crate::bringup::record("BootFramebufferScanout", 1);
+                                    state.boot_framebuffer = Some(framebuffer);
+                                },
+                                Err(error) => {
+                                    crate::bringup::record("BootFramebufferScanout", error.0.to_u32());
+                                    let _ = framebuffer.destroy(&boot_chan);
+                                },
+                            }
                         },
-                        Err(error) => {
-                            crate::bringup::record("BootFramebufferScanout", error.0.to_u32());
-                            let _ = framebuffer.destroy(&boot_chan);
-                        },
+                        Err(error) => crate::bringup::record("BootFramebufferCreate", error.0.to_u32()),
                     }
-                },
-                Err(error) => crate::bringup::record("BootFramebufferCreate", error.0.to_u32()),
+                }
             }
         }
-
-        //Err(NtStatus(STATUS::UNSUCCESSFUL))
 
         Ok(num_scanouts)
+    }
 
-        } else {
-        Ok(0)
+    fn start_thermal_worker(&mut self, drm_size: u32) {
+        if let Some(tw) = self.thermal_worker.take() {
+            tw.stop();
         }
+        let chan = self.state.as_ref().map(|state| state.queue_handler.chan.clone());
+        self.thermal_worker = match chan {
+            Some(chan) if drm_size >= size_of::<HostThermalCaps>() as u32 => {
+                ThermalWorker::start(chan, drm_size)
+            },
+            _ => None,
+        };
+    }
+
+    fn clear_pending_scanouts(&self) {
+        while self.pending_scanouts.pop().is_some() {}
+        while self.pending_scanout_drops.pop().is_some() {}
     }
 
     pub fn query_info(&self, query_info: &DXGKARG_QUERYADAPTERINFO) -> Result<(), NtStatus> {
@@ -2500,10 +2686,22 @@ impl Adapter {
         } else {
             Ok(())
         };
+
+        // Stop the flip DPC before clearing scanouts: otherwise an in-flight
+        // flip could queue another scanout after we cleared the host state.
         self.disable_interrupts_synchronized();
+
+        // Clear the scanouts after stopping the flip timer and flushing DPCs.
+        if let Some(state) = self.state.as_ref() {
+            for source in 0..state.num_scanouts as u32 {
+                let _ = self.disable_scanout(source);
+            }
+        }
+        self.clear_pending_scanouts();
         if let Some(state) = self.state.as_mut() {
             state.queue_handler.begin_reset();
         }
+        self.pending_display = None;
         // take would overflow the stack lol, safe language btw
         self.state.clear();
 
@@ -2515,6 +2713,29 @@ impl Adapter {
     /// buffers.
     pub fn reset_from_timeout(&mut self) -> Result<(), NtStatus> {
         crate::bringup::record("TdrResetStage", 1);
+
+        // Forensic snapshot of the channel that is about to die.  Taken before
+        // `begin_reset()` + `state.clear()` so the fences still describe the
+        // work that timed out; registered (PASSIVE_LEVEL) and logged, because
+        // the ring buffer may wrap before anyone reads the dump.
+        let tdr = TDR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::bringup::record("TdrCount", tdr);
+        if let Some(state) = self.state.as_ref() {
+            let generation = state.queue_handler.channel().generation();
+            crate::bringup::record("TdrGeneration", generation as u32);
+            for node_ordinal in 0..Engine::TOTAL_COUNT {
+                let engine = Engine::try_from_node_ordinal(node_ordinal).unwrap();
+                let submitted = state.queue_handler.last_submitted_fence(engine);
+                let completed = state.queue_handler.last_completed_fence(engine);
+                info!(
+                    "{}: TDR #{} generation {}: engine {:?} submitted {} completed {}",
+                    function!(), tdr, generation, engine, submitted, completed
+                );
+                crate::bringup::record(&alloc::format!("TdrGen{node_ordinal}Submitted"), submitted);
+                crate::bringup::record(&alloc::format!("TdrGen{node_ordinal}Completed"), completed);
+            }
+        }
+
         info!("{}: beginning adapter reset", function!());
 
         if let Some(tw) = self.thermal_worker.take() {
@@ -2528,7 +2749,16 @@ impl Adapter {
         };
         crate::bringup::record("TdrResetStage", 3);
 
+        // Flush running DPCs before taking the snapshot: a pending
+        // SetVidPnSourceAddress or flip must not mutate the display state while
+        // it is being moved into `pending_display`.
         self.disable_interrupts_synchronized();
+
+        // Keep the display configuration across the state teardown: the OS owns
+        // the VidPn and re-querying it is what used to blow the TDR deadline.
+        self.pending_display = self.take_display_snapshot();
+        self.clear_pending_scanouts();
+
         if let Some(state) = self.state.as_mut() {
             crate::bringup::record("TdrResetStage", 4);
             state.queue_handler.begin_reset();
@@ -2554,8 +2784,31 @@ impl Adapter {
         let start_info = self.start_info.ok_or(NtStatus(STATUS::REINITIALIZATION_NEEDED))?;
         let interface = self.start_interface.ok_or(NtStatus(STATUS::REINITIALIZATION_NEEDED))?;
         crate::bringup::record("TdrRestartStage", 31);
-        let result = self.start(&start_info, interface, false);
+        // Keep the VidPn: re-querying it (capsets, display info, EDID per
+        // scanout) is several blocking control-queue round-trips, and dxgkrnl
+        // measures the TDR recovery in seconds.
+        let snapshot = self.pending_display.take();
+        crate::bringup::record("TdrRestartMode", if snapshot.is_some() { 2 } else { 1 });
+
+        let (t0, freq) = wdk::wdm::ke_query_performance_counter();
+        let result = self.start_impl(&start_info, interface, false, snapshot);
         crate::bringup::record("TdrRestartStage", 32);
+
+        let elapsed_ms = ((wdk::wdm::ke_query_performance_counter().0 - t0) * 1000).checked_div(freq.max(1)).unwrap_or(0);
+        crate::bringup::record("TdrRestartMs", elapsed_ms.min(u32::MAX as u64) as u32);
+        if elapsed_ms > 3_000 {
+            warn!("{}: restart took {} ms (TDR deadline is seconds)", function!(), elapsed_ms);
+        }
+
+        if result.is_ok() {
+            // Announce the new id space: everything dxgkrnl still holds from
+            // before this point is stale by construction.
+            let generation = self.state.as_ref()
+                .map(|state| state.queue_handler.channel().generation())
+                .unwrap_or(0);
+            info!("{}: adapter restarted on channel generation {} in {} ms", function!(), generation, elapsed_ms);
+            crate::bringup::record("TdrRestartGeneration", generation as u32);
+        }
         result
     }
 
@@ -2617,6 +2870,10 @@ impl Adapter {
         if !self.interrupts_enabled.load(Ordering::Acquire) {
             return;
         }
+        // Process scanout requests handed off from DIRQL before forwarding the
+        // normal interrupt work. This runs at DISPATCH_LEVEL.
+        self.drain_pending_scanouts();
+
         let Ok(state) = check_state!(self) else {
             return;
         };
@@ -2713,6 +2970,20 @@ impl Adapter {
 
         debug!("{}: DmaSubmit({:?}, {})", function!(), engine, submit_command.SubmissionFenceId);
         //info!("{}: engine {:?}: {:?}", function!(), engine, submit_command);
+
+        // First submission on a freshly restarted channel: if the host-side
+        // reset left the device wedged, this fence is the one that will never
+        // complete, so make it easy to find in the log.
+        let generation = chan.generation();
+        let pending = fence.wrapping_sub(state.queue_handler.last_completed_fence(engine));
+        if LAST_SUBMIT_GENERATION.swap(generation, Ordering::Relaxed) != generation {
+            info!(
+                "{}: first DmaSubmit on channel generation {}: engine {:?} fence {} pending {}",
+                function!(), generation, engine, fence, pending
+            );
+            crate::bringup::record("FirstSubmitFenceAfterRestart", fence);
+            crate::bringup::record("FirstSubmitGeneration", generation as u32);
+        }
 
         let simultaneously_running_commands = fence - state.queue_handler.last_completed_fence(engine);
         let max_simultaneously_running_commands = state.max_simultaneously_running_commands[engine.node_ordinal() as usize].fetch_max(simultaneously_running_commands, Ordering::SeqCst);
@@ -3693,7 +3964,13 @@ impl Adapter {
             }
         } else {
             for &scanout in targets {
-                state.outputs[scanout as usize].as_ref().unwrap().hide_cursor(scanout, &chan, state.empty_cursor.as_ref().unwrap())?;
+                // The empty cursor is created on the live channel; after a TDR
+                // restart it can legitimately be missing (host still wedged).
+                let Some(empty_cursor) = state.empty_cursor.as_ref() else {
+                    debug!("{}: no empty cursor, skipping hide on scanout {}", function!(), scanout);
+                    continue;
+                };
+                state.outputs[scanout as usize].as_ref().unwrap().hide_cursor(scanout, &chan, empty_cursor)?;
             }
         }
 
@@ -3763,15 +4040,221 @@ impl Adapter {
         timer.black.map(|_| &timer.panel)
     }
 
+    fn targets_for_state(
+        state: &AdapterState,
+        source: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    ) -> Result<&[D3DDDI_VIDEO_PRESENT_TARGET_ID], NtStatus> {
+        if source as usize >= state.source_target_map.len() {
+            return Err(NtStatus(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE));
+        }
+        let targets = &state.source_target_map[source as usize];
+        if targets.is_empty() {
+            return Err(NtStatus(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE));
+        }
+        Ok(targets)
+    }
+
+    /// DIRQL entry point for DxgkDdiSetVidPnSourceAddress. It must stay
+    /// lock-free, allocation-free and log-free; the actual scanout work is
+    /// queued for the adapter DPC.
+    pub fn queue_scanout_from_dirql(
+        &self,
+        source: u32,
+        allocation: *mut core::ffi::c_void,
+        addr: u64,
+    ) -> Result<(), NtStatus> {
+        // stop()/reset clear interrupts_enabled before dropping AdapterState.
+        // Do not enqueue or touch self.state once teardown has begun; a DPC
+        // queued after KeFlushQueuedDpcs() would run against freed state.
+        if !self.interrupts_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let pending = if allocation.is_null() {
+            PendingScanout::Disable { source }
+        } else {
+            let Some(alloc) = <Allocation as TaggedExt>::from_arc_handle_weak_silent(allocation) else {
+                return Err(NtStatus(STATUS::INVALID_PARAMETER));
+            };
+            PendingScanout::Set { source, alloc, addr }
+        };
+
+        if let Some(evicted) = self.pending_scanouts.force_push(pending) {
+            if let Err(evicted) = self.pending_scanout_drops.push(evicted) {
+                // Dropping a Weak at DIRQL could free pool memory. If both
+                // queues are full, leak the entry rather than run destructors
+                // at DIRQL; this is a saturation case, not the normal path.
+                core::mem::forget(evicted);
+            }
+        }
+        self.queue_dpc_from_dirql();
+        Ok(())
+    }
+
+    fn queue_dpc_from_dirql(&self) {
+        // Re-check here as well: teardown may have disabled interrupts after
+        // queue_scanout_from_dirql() passed its initial check. Never read
+        // self.state after disable_interrupts_synchronized().
+        if !self.interrupts_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(state) = self.state.as_ref() {
+            state.queue_handler.dxgk_interface().queue_dpc();
+        }
+    }
+
+    /// Drain scanout requests handed off from DIRQL. Runs from the adapter DPC
+    /// at DISPATCH_LEVEL.
+    fn drain_pending_scanouts(&self) {
+        let _guard = self.scanout_lock.lock();
+        let Some(state) = self.state.as_ref() else {
+            drop(_guard);
+            self.clear_pending_scanouts();
+            return;
+        };
+        while let Some(pending) = self.pending_scanouts.pop() {
+            match pending {
+                PendingScanout::Set { source, alloc, addr } => {
+                    let _ = self.queue_scanout_weak_locked(state, source, alloc, addr);
+                },
+                PendingScanout::Disable { source } => {
+                    let _ = self.disable_scanout_locked(state, source);
+                },
+            }
+        }
+        while self.pending_scanout_drops.pop().is_some() {}
+    }
+
+    /// Stop scanning a source out without touching its VidPn state. Used when
+    /// dxgkrnl takes the display away: a remote desktop session, a monitor
+    /// switch, or the driver being stopped for an update. The pending flips
+    /// are dropped instead of being re-armed against a surface the OS may free.
+    ///
+    /// `visible` is deliberately left alone: DxgkDdiSetVidPnSourceAddress(NULL)
+    /// can be followed by a normal flip without a SetVidPnSourceVisibility(TRUE).
+    pub fn disable_scanout(&self, source: D3DDDI_VIDEO_PRESENT_SOURCE_ID) -> Result<(), NtStatus> {
+        trace!("{}: source {}", function!(), source);
+        let state = check_state!(self)?;
+        let _irql = DispatchIrql::raise();
+        let _guard = self.scanout_lock.lock();
+        self.disable_scanout_locked(state, source)
+    }
+
+    fn disable_scanout_locked(
+        &self,
+        state: &AdapterState,
+        source: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    ) -> Result<(), NtStatus> {
+        let targets = Self::targets_for_state(state, source)?;
+
+        for &scanout in targets {
+            let Some(output) = state.outputs.get(scanout as usize).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+            // Stop pending flips before removing the host scanout and the
+            // remembered address, so a concurrent flip cannot re-arm it.
+            let mut dropped = 0u32;
+            while output.flipq.pop().is_some() {
+                dropped += 1;
+            }
+            *output.last_scanout.lock() = None;
+            if let Err(status) = state.queue_handler.channel().clear_scanout(scanout) {
+                warn!("{}: scanout {}: failed to clear host scanout: {:?}", function!(), scanout, status);
+            }
+            if dropped != 0 {
+                debug!("{}: scanout {}: dropped {} pending flips", function!(), scanout, dropped);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Track the display on/off transitions that a remote desktop session or a
+    /// monitor switch produces. Hiding the source must stop the scanout, but the
+    /// last address has to survive so showing it again re-arms the scanout:
+    /// Windows does not always send a fresh SetVidPnSourceAddress, and without
+    /// one the desktop never comes back and every presenting client stalls.
+    pub fn set_scanout_visible(&self, source: D3DDDI_VIDEO_PRESENT_SOURCE_ID, visible: bool) -> Result<(), NtStatus> {
+        trace!("{}: source {} visible {}", function!(), source, visible);
+        let state = check_state!(self)?;
+        let _irql = DispatchIrql::raise();
+        let _guard = self.scanout_lock.lock();
+        self.set_scanout_visible_locked(state, source, visible)
+    }
+
+    fn set_scanout_visible_locked(
+        &self,
+        state: &AdapterState,
+        source: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+        visible: bool,
+    ) -> Result<(), NtStatus> {
+        let targets = Self::targets_for_state(state, source)?;
+
+        for &scanout in targets {
+            let Some(output) = state.outputs.get(scanout as usize).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+            if visible {
+                output.visible.store(true, Ordering::Release);
+                let last = output.last_scanout.lock().clone();
+                match last {
+                    Some((alloc, addr)) if alloc.strong_count() != 0 => {
+                        if let Some((_, dropped)) = output.flipq.force_push((alloc, addr)) {
+                            warn!("{}: scanout {}: dropped scanout on re-arm: {:?}", function!(), scanout, dropped);
+                        }
+                        info!("{}: scanout {}: re-armed after display switch", function!(), scanout);
+                    },
+                    _ => {
+                        debug!("{}: scanout {}: no scanout to re-arm", function!(), scanout);
+                    },
+                }
+            } else {
+                // Order matters: stop new flips and drain the queue before
+                // clearing the host scanout, so a concurrent flip cannot put
+                // the old surface back on screen.
+                output.visible.store(false, Ordering::Release);
+                while output.flipq.pop().is_some() {}
+                if let Err(status) = state.queue_handler.channel().clear_scanout(scanout) {
+                    warn!("{}: scanout {}: failed to clear host scanout: {:?}", function!(), scanout, status);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Queue a SetVidPnSourceAddress result. Called from the DPC (DISPATCH) or
+    /// as a convenience wrapper from PASSIVE code; never from DIRQL.
     pub fn queue_scanout(&self, source: D3DDDI_VIDEO_PRESENT_SOURCE_ID, alloc: &Arc<Allocation>, addr: u64) -> Result<(), NtStatus> {
         trace!("{}", function!());
         let state = check_state!(self)?;
-        let targets = self.targets_for_source(source)?;
+        let weak = Arc::downgrade(alloc);
+        let _irql = DispatchIrql::raise();
+        let _guard = self.scanout_lock.lock();
+        self.queue_scanout_weak_locked(state, source, weak, addr)
+    }
+
+    fn queue_scanout_weak_locked(
+        &self,
+        state: &AdapterState,
+        source: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+        weak: Weak<Allocation>,
+        addr: u64,
+    ) -> Result<(), NtStatus> {
+        let targets = Self::targets_for_state(state, source)?;
 
         for &scanout in targets {
-            let weak = Arc::downgrade(alloc);
-            if let Some((dropped_addr, dropped_alloc)) = state.outputs[scanout as usize].as_ref().unwrap().flipq.force_push((weak, addr)) {
-                warn!("{}: dropped scanout: {:?}", function!(), dropped_alloc);
+            let Some(output) = state.outputs.get(scanout as usize).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+            // Remember it even while the source is hidden, so the display can be
+            // re-armed without waiting for another address change.
+            *output.last_scanout.lock() = Some((weak.clone(), addr));
+            if !output.visible.load(Ordering::Acquire) {
+                debug!("{}: scanout {}: source hidden, not scanning out", function!(), scanout);
+                continue;
+            }
+            if let Some((dropped_addr, dropped_alloc)) = output.flipq.force_push((weak.clone(), addr)) {
+                warn!("{}: dropped scanout: {:?} at {:?}", function!(), dropped_alloc, dropped_addr);
             }
         }
 
@@ -3785,10 +4268,18 @@ impl Adapter {
         check_vidpn_present_path(state.num_scanouts, present_path)?;
         if state.num_scanouts == 1 {
             if let Some(turns) = rotation_quarter_turns(present_path.ContentTransformation.Rotation) {
-                self.present_rotation.store(turns, Ordering::Release);
+                self.set_present_rotation(turns);
             }
         }
         Ok(())
+    }
+
+    /// Update the rotation seen by the flip timer under the same lock that
+    /// serializes scanout submissions and rectangle updates.
+    fn set_present_rotation(&self, rotation: u32) {
+        let _irql = DispatchIrql::raise();
+        let _guard = self.scanout_lock.lock();
+        self.present_rotation.store(rotation, Ordering::Release);
     }
 
     pub fn path_needs_rotation_blit(&self, caps: &DXGKARG_QUERYVIDPNHWCAPABILITY) -> Result<bool, NtStatus> {
@@ -3831,7 +4322,7 @@ impl Adapter {
         trace!("{}: num paths: {}", function!(), num_paths);
 
         if num_paths == 0 {
-            self.present_rotation.store(0, Ordering::Release);
+            self.set_present_rotation(0);
             return Ok(());
         }
 
@@ -3846,6 +4337,8 @@ impl Adapter {
             return Err(NtStatus(STATUS::INVALID_PARAMETER));
         };
 
+        // Validate the union discriminant before reading Format.Graphics; a
+        // wrong Type makes the union read undefined behaviour.
         check_vidpn_source_mode(&pinned_mode_info).inspect_err(|e|
             error!("{}: pinned mode info is invalid: {:?}", function!(), e)
         )?;
@@ -3864,6 +4357,7 @@ impl Adapter {
         debug!("{}: num paths for source {}: {}", function!(), commit.AffectedVidPnSourceId, num_paths_for_source);
 
         let mut targets = SmallVec::new();
+        let mut updated_rects: SmallVec<[(u32, commands::Rect); 4]> = SmallVec::new();
         let mut rotation = 0;
         for path in 0..num_paths_for_source {
             let target = topology.enum_path_targets_from_source(commit.AffectedVidPnSourceId, path).inspect_err(|e|
@@ -3878,6 +4372,13 @@ impl Adapter {
             check_vidpn_present_path(state.num_scanouts, &path_info).inspect_err(|e|
                 error!("{}: invalid path info for source {}, target {}: {:?}", function!(), commit.AffectedVidPnSourceId, target, e)
             )?;
+            // `check_vidpn_present_path` validates path_info.VidPnTargetId.
+            // Keep an explicit bound on the enumerated target before indexing
+            // state.outputs: a malformed topology must never panic the kernel.
+            if target as usize >= state.outputs.len() || target >= state.num_scanouts as u32 {
+                error!("{}: target {} out of range (num_scanouts {})", function!(), target, state.num_scanouts);
+                return Err(NtStatus(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_TARGET));
+            }
             if state.num_scanouts == 1 {
                 rotation = rotation_quarter_turns(path_info.ContentTransformation.Rotation).unwrap_or(0);
             }
@@ -3885,7 +4386,7 @@ impl Adapter {
             targets.push(target);
             let output = state.outputs[target as usize].as_mut().ok_or(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_TARGET)?;
 
-            let current_mode = output.modes.iter().position(|mode| mode.width == width && mode.height == height)
+            let mut current_mode = output.modes.iter().position(|mode| mode.width == width && mode.height == height)
                 .or_else(|| {
                     if rotation % 2 == 1 {
                         output.modes.iter().position(|mode| mode.width == height && mode.height == width)
@@ -3893,17 +4394,46 @@ impl Adapter {
                         None
                     }
                 });
-            let Some(current_mode) = current_mode else {
-                error!("{}: mode {}x{} does not exist on target {}", function!(), width, height, target);
-                return Err(NtStatus(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE));
-            };
+            if current_mode.is_none() {
+                // Unknown size (typical when a remote desktop session resizes
+                // the desktop). A virtual display should simply support it.
+                warn!("{}: mode {}x{} was not advertised by target {}, adding it", function!(), width, height, target);
+                output.modes.push(MonitorMode {
+                    width,
+                    height,
+                    refresh_rate: output.modes.first().map(|mode| mode.refresh_rate).unwrap_or(60),
+                });
+                crate::bringup::record("CommitVidpnModeAdded", 1);
+                current_mode = Some(output.modes.len() - 1);
+            }
+            let current_mode = current_mode.unwrap();
 
             output.current_mode = Some(current_mode);
+            // Keep the host scanout rectangle in step with the accepted mode
+            // and remember it for the flip timer, which owns the submissions.
+            if output.rect.width != width || output.rect.height != height {
+                output.rect = commands::Rect { x: 0, y: 0, width, height };
+            }
+            updated_rects.push((target, output.rect));
         }
 
         state.source_target_map[commit.AffectedVidPnSourceId as usize] = targets;
         if let Some(timer) = &self.flip_timer { timer.inner.panel.path(false); }
+
+        // Commit is PASSIVE; the flip timer runs in a DPC. Serialize the
+        // rectangle and rotation update with the timer using the same lock
+        // order as flip(): scanout_lock first, then rects.
+        let _irql = DispatchIrql::raise();
+        let _guard = self.scanout_lock.lock();
         self.present_rotation.store(rotation, Ordering::Release);
+        if let Some(timer) = &self.flip_timer {
+            let mut rects = timer.inner.rects.lock();
+            for (target, rect) in updated_rects {
+                if let Some(slot) = rects.get_mut(target as usize) {
+                    *slot = rect;
+                }
+            }
+        }
 
         Ok(())
     }
@@ -3931,10 +4461,14 @@ impl Adapter {
             }
             if let Ok(source_mode_set) = vidpn.acquire_source_mode_set_autorelease(path.VidPnSourceId) {
                 if let Ok(Some(pinned)) = source_mode_set.acquire_pinned_mode_info_autorelease() {
-                    let (w, h) = unsafe { (pinned.Format.Graphics.PrimSurfSize.cx, pinned.Format.Graphics.PrimSurfSize.cy) };
-                    if let Some(output) = state.outputs[tgt].as_mut() {
-                        if let Some(pos) = output.modes.iter().position(|m| m.width == w && m.height == h) {
-                            output.current_mode = Some(pos);
+                    // The source mode union is only valid for a graphics mode.
+                    if pinned.Type == D3DKMDT_VIDPN_SOURCE_MODE_TYPE::D3DKMDT_RMT_GRAPHICS {
+                        let graphics = unsafe { &pinned.Format.Graphics };
+                        let (w, h) = (graphics.PrimSurfSize.cx, graphics.PrimSurfSize.cy);
+                        if let Some(output) = state.outputs[tgt].as_mut() {
+                            if let Some(pos) = output.modes.iter().position(|m| m.width == w && m.height == h) {
+                                output.current_mode = Some(pos);
+                            }
                         }
                     }
                 }
