@@ -1606,8 +1606,18 @@ impl EngineState {
     const RESPONSIVE_TIMEOUT_SEC: u64 = 30;
 
     fn submit(&self, fence: u32) {
-        self.last_submitted_fence.store(fence, Ordering::SeqCst);
         let (now, _) = ke_query_performance_counter();
+        if self.last_submitted_fence.load(Ordering::SeqCst) == 0 {
+            // A fresh channel generation does not mean dxgkrnl restarts its
+            // fence sequence: after a TDR restart the next submission on an
+            // engine continues from the previous ID (Copy: 6 -> 7, not 1).
+            // Seed the completed baseline from this first fence so the +1
+            // contiguity check in notify_fence() does not park every new
+            // fence forever in pending_fences.
+            self.last_completed_fence.store(fence.wrapping_sub(1), Ordering::SeqCst);
+            self.last_completed_timestamp.store(now, Ordering::SeqCst);
+        }
+        self.last_submitted_fence.store(fence, Ordering::SeqCst);
         self.last_submitted_timestamp.store(now, Ordering::SeqCst);
     }
 
